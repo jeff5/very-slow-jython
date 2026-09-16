@@ -72,15 +72,38 @@ must be merged with the generated classes in any practical build.
 The putative AST and parser classes also depend on the Jython core classes
 assumed to be at `org.python.objects`
 for which placeholders are provided in the project.
+At present, the generated code assumes (broadly)
+the Jython 2 data models which is not correct for us.
 
-It ought then to be possible to compile the AST nodes and parser with:
-```
-$ javac -d classes -sourcepath generated:java/src generated/org/python/parser/GeneratedParser.java
-```
-and get the compiled classes in `./classes`.
+The Gradle build for the project will generate and compile
+the AST classes as (far as is currently possible).
+
 At the time of writing,
-the generated and support Java code does not compile as a joint code base
-without error because of inconsistencies in code generation.
+we are not able to generate a valid parser
+because of inconsistencies in code generation.
+
+## AST Class Hierarchy
+
+The AST classes generated here are
+Java classes used internally by the parser and code generator.
+They are not the objects exposed by the `ast` module of
+the Python standard library.
+(It is the same in CPython where the corresponding `structs` are
+defined in C and members accessed by offset in memory.)
+
+Instances of classes in the `ast` module are very malleable,
+with the possibility of adding members dynamically
+to meet the requirements of unknown future applications.
+The internal objects have fixed requirements
+and are treated as immutable in the parser
+(but not in the CPython optimiser).
+
+This means that the Java class hierarchy of the internal classes
+need on be constrained by that in the `ast` module,
+in particular that they need not all derive from a common base class,
+and also that we are free to use a Java `enum` for the simple types.
+We cannot use Java record classes if we are to emulate the CPython
+approach to optimisation.
 
 
 ## AST-Visitors
@@ -119,7 +142,7 @@ from C to Java, we also include a simple *C parser*.
 
 The information flow amongst several of these elements is depicted in
 [A Visual Guide to Source Generation](doc/generation.md).
-If you are interested in navigating the Pegen2 code,
+If you are interested in navigating the parser generator code,
 and relating it to that in CPython,
 [A Survey of the Modules](doc/modules.md) is intended to help.
 
