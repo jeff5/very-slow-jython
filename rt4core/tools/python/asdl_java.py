@@ -17,6 +17,7 @@ import sys
 import asdl
 
 from codegen.javagen import (
+    JavaPackage,
     JavaClass,
     JavaContext,
     JavaPseudoEnum,
@@ -72,8 +73,10 @@ class AsdlJavaContext(JavaContext):
         """
         super().__init__()
         self.dest_path = dest_path
-        self.core_package = core_package
-        self.ast_package = ast_package
+
+        self.core_package = self.add_package(JavaPackage(core_package))
+        self.ast_package = self.add_package(JavaPackage(ast_package))
+
         self.base_type = base_type
         self.generator = AsdlJavaContext._generator_name(generator)
         self._ast_path = None  # meaning not computed/created
@@ -114,7 +117,7 @@ class AsdlJavaContext(JavaContext):
         """Get path for AST generated source directory (and create)"""
         if not self._ast_path:
             self._ast_path = self.dest_path.joinpath(
-                *self.ast_package.split('.'))
+                *self.ast_package.name.split('.'))
             self._ast_path.mkdir(parents=True, exist_ok=True)
         return self._ast_path
 
@@ -240,6 +243,10 @@ class NamingVisitor(asdl.VisitorBase):
         self.add_function(f'_PyAST_{name}', {}, f'AST.{java_name}', {})
 
 
+# Shorthands for modifier specifications
+_PUBLIC = ('public',)
+
+
 class DefiningVisitor(asdl.VisitorBase):
     """
     Visitor to generate classes and enums for the AST.
@@ -251,10 +258,10 @@ class DefiningVisitor(asdl.VisitorBase):
     def __init__(self, context: AsdlJavaContext):
         super().__init__()
         self.context = context
-        self.package = context.ast_package
+        self.ast_package = context.ast_package
         self.cls_stack = [context.base_type]
-        self.default_visitor = JavaVisitor("ASTDefaultVisitor", base_cls=None,
-                                           package=self.package, modifiers=['public'])
+        self.default_visitor = JavaVisitor("ASTDefaultVisitor")
+        self.ast_package.add(self.default_visitor)
         self.visitor_stack = [(self.cls_stack[0], self.default_visitor)]
         self.java_classes = [self.default_visitor]
 
@@ -271,21 +278,27 @@ class DefiningVisitor(asdl.VisitorBase):
     def begin_class(self, name: str,
                     cls_type: Callable[..., JavaClass] = JavaClass,
                     create_visitor: bool = False):
+
         base_cls = self.cls_stack[-1]
-        cls = cls_type(name, base_cls=base_cls,
-                       package=self.package, modifiers=['public'])
+
+        cls = cls_type(name, _PUBLIC, base=base_cls)
         self.cls_stack.append(cls)
         self.java_classes.append(cls)
+        self.ast_package.add(cls)
+
         if cls.visitable:
             for (_, visitor) in self.visitor_stack:
                 visitor.add_visit_method(cls)
+
         if create_visitor:
-            iface = JavaVisitorInterface(name + 'Visitor',
-                                         package=self.package)
+            # Create visitor interface specific to type (e.g. ExprVisitor)]
+            iface = JavaVisitorInterface(name + 'Visitor', _PUBLIC)
             self.visitor_stack.append((cls, iface))
             self.java_classes.append(iface)
+            self.ast_package.add(iface)
             # The default visitor implements this interface too
             self.default_visitor.add_interface(iface)
+
         return cls
 
     def end_class(self):

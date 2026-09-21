@@ -1,37 +1,32 @@
 """
-This module provides classes that can be used to describe Java classes,
-then to generate the corresponding Java source code. We only implement
-a small subset of the possible types.  For instance, we do not support
-'protected' class members.
+This module provides Python classes that can be used to describe Java
+classes, and to generate the corresponding Java source code. The
+classes here are based on the grammar of types declarations and method
+definitions in The Java Language Specification SE 17 (JLS17). We make
+simplifications and omissions, since we do not need all the concepts.
 
 You can find an example of use at the end of this file.  The primary
 use case is probably to have one or several instances of `JavaClass`,
 where you may add `JavaVariable`s as fields and `JavaMethod`s.
 `JavaVariable`s are also used to represent parameters of methods.
 
-Additionally, there is a `JavaInterface` class and some more
-specialised variants such as `JavaPseudoEnum` to create a
-JavaClass that behaves almost like a Java-enum.  We also support
-memoized methods in two variants: a more general version and a
-specialised version used in our generated parser.
-
-Although this module was written for the Java-pegen project, it is
-fairly general and is probably adaptable to other projects.
+Additionally, there are specialised variants such as `JavaPseudoEnum`
+to create a JavaClass that behaves almost like a Java-enum but extends
+a base class. We also support memoized methods in two variants: a more
+general version and a specialised version used in our generated parser.
 
 Much of this code originated in Tobias Kohn's Java-pegen project. It
-has been mildly adapted for use in Jython.
+has been extensively adapted for use in Jython.
 """
-from collections.abc import Set, Iterable
+from collections import namedtuple
+from collections.abc import Set, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 import itertools
 from pathlib import Path
 from typing import Callable, Optional
 import re
 
-# Commonly used names we choose to avoid
-_JAVA_UBIQUITOUS_NAMES = [
-    'List', 'Set', 'Map',
-]
 
 # The list of default methods is used to determine whether a method needs an `@Override` annotation.
 _JAVA_DEFAULT_METHODS = {
@@ -59,16 +54,10 @@ _JAVA_KEYWORDS = {
     'const', 'native', 'super', 'while', '_',
 }
 
-_JAVA_PRIMITIVES = {
-    'boolean': 'Boolean',
-    'byte': 'Byte',
-    'char': 'Character',
-    'double': 'Double',
-    'float': 'Float',
-    'int': 'Integer',
-    'long': 'Long',
-    'short': 'Short',
-}
+# We need a set of all reserved names in order to avoid Java keywords.
+# Later we shall add names commonly appearing unqualified in the code:
+# primitives and those from "java.lang" and "java.util".
+_JAVA_RESERVED_NAMES = set(_JAVA_KEYWORDS) | set(_JAVA_MODIFIERS)
 
 
 def checked_java_name(name: str) -> str:
@@ -81,7 +70,7 @@ def checked_java_name(name: str) -> str:
         # During module initialisations attribute may be missing.
         pkg = getattr(JavaPackage, pkg_name, None)
         if pkg is not None and pkg.get(name) is not None:
-            raise ValueError(f"Name {pkg_name} clashes with {pkg.name}")
+            raise ValueError(f"Name {name} clashes with {pkg.name} member")
 
     if not isinstance(name, str):
         raise TypeError("name must be a string")
@@ -89,18 +78,20 @@ def checked_java_name(name: str) -> str:
     if not (allowed.fullmatch(name)):
         raise ValueError(f"A Java name contains only letters, digits and '_' ('{name}')")
 
-    if name in _JAVA_KEYWORDS or name in _JAVA_MODIFIERS:
-        raise ValueError(f"A Java name cannot be a keyword")
-
-    # Disallow name clashes with types in these pre-defined packages.
-    disallow_in("PRIMITIVES")
-    disallow_in("JAVA_LANG")
+    if name in _JAVA_RESERVED_NAMES:
+        # Diagnose name clashes with pre-defined packages.
+        disallow_in("JAVA_LANG")
+        disallow_in("JAVA_UTIL")
+        raise ValueError(f"The name cannot be a keyword or primitive")
 
     return name
 
 
 class JavaModifiers(set):
     """A set of modifiers (public, )"""
+
+    # At most one allowed:
+    _PPP = {'public', 'protected', 'private'}
 
     def __str__(self):
         return ' '.join(m for m in self._ORDERED if m in self)
@@ -126,10 +117,17 @@ class JavaModifiers(set):
         invalid = s - cls.ALL
         if invalid:
             raise ValueError(f"Invalid modifier(s) {invalid}")
+        if len(s.intersection(JavaModifiers._PPP)) > 1:
+            raise ValueError(f"At most one of {JavaModifiers._PPP} allowed")
 
     def add(self, other):
         super().add(other)
         self._check(self)
+
+# Shorthands for modifier specifications
+_PUBLIC = ('public',)
+_PUBLIC_FINAL = ('public', 'final')
+_PUBLIC_STATIC = ('public', 'static')
 
 
 class JavaClassModifiers(JavaModifiers):
@@ -187,6 +185,10 @@ class JavaModifiersMixin:
         return 'public' in self.modifiers
 
     @property
+    def is_protected(self) -> bool:
+        return 'protected' in self.modifiers
+
+    @property
     def is_private(self) -> bool:
         return 'private' in self.modifiers
 
@@ -199,90 +201,153 @@ class JavaModifiersMixin:
         return 'final' in self.modifiers
 
 
-class JavaType(JavaModifiersMixin):
+class JavaType:
     """
     Any Java type (class, interface, enum, etc.). Variables,
     parameters, fields etc. have types, although since they are
     often supplied as strings in this code, we also have a
-    registry (global for the application) to map strings to
-    types.
+    package lookup to map strings to types.
 
-    name         -- of the type
-    comment      -- to appear in source
-    modifiers    -- Java class modifiers
-    nest         -- containing class (if nested) or None
-    is_primitive -- is a primitive (specified only internally)
+    name            -- of the type
+    modifiers       -- Java class modifiers
+    default_value   -- of variable of this type
+    comment         -- to appear in source
+    parent          -- containing class, package or None=primitive
     """
     def __init__(
             self,
             name: str,
-            modifiers: Optional[set[str]] = None,
+            default_value: str,
             *,
-            nest: "Optional[JavaType]" = None,
             comment: Optional[str] = None,
-            is_primitive:bool = False
+            parent: "Optional[JavaClassOrInterface|JavaPackage]" = None,
     ):
         self.name = checked_java_name(name)
         self.comment = comment
-        self.nest = nest
-        if modifiers is None:
-            modifiers = []
-        self.modifiers = JavaClassModifiers(modifiers)
-        self.is_primitive = is_primitive
-        if (self.is_primitive):
-            self.modifiers.add('final')
-        self._package = None
+        self._parent: Optional[JavaClassOrInterface|JavaPackage] = parent
+        if isinstance(parent, JavaClassOrInterface):
+            parent.nested[name] = self
+        if default_value != "null":
+            self._default_value = default_value
 
     def __repr__(self):
-        return f"{self.__class__.__name__}({self.name!r}, {self.type!r})"
+        return f"{self.__class__.__name__}({self.name!r})"
 
     @property
     def package(self) -> "JavaPackage|None":
+        """Package ontaining this type"""
         current = self
-        while current:
-            current = current.nest
-        return current._package
+        while isinstance(p:=current._parent, JavaType):
+            current = p
+        return p
 
-    @package.setter
-    def package(self, p: "JavaPackage"):
-        if not isinstance(p, JavaPackage):
-            raise TypeError("'package' must be set to a JavaPackage")
-        if self.nest is None and self._package is None:
-            self._package = p
-            p.add(self)
+    @property
+    def parent(self) -> "JavaClassOrInterface|None":
+        """Type within which this type is nested (or None)"""
+        p = self._parent
+        return p if isinstance(p, JavaType) else None
+
+    @property
+    def is_primitive(self) -> bool:
+        """Type is primitive (in no package)"""
+        return self._parent is None
+
+    @property
+    def default_value(self) -> str:
+        """Default value of a variable of this type"""
+        return self._default_value if self.is_primitive else "null"
+
+
+class JavaClassOrInterface(JavaType, JavaModifiersMixin):
+    """
+    Common properties of classes and interfaces.
+
+    name        -- of the type
+    modifiers   -- Java class modifiers
+    comment     -- to appear in source
+    parent      -- containing class or interface
+    generics    -- parameterising the type
+    """
+    def __init__(
+            self,
+            name: str,
+            modifiers: Iterable[str],
+            *,
+            comment: Optional[str] = None,
+            parent: "Optional[JavaClassOrInterface]" = None,
+            generics: Optional[list[str]|str] = None,
+    ):
+        assert parent is None or isinstance(parent, JavaClassOrInterface)
+        super().__init__(name, "null", comment=comment, parent=parent)
+
+        self.modifiers = JavaClassModifiers(modifiers)
+
+        if isinstance(generics, str):
+            generics = generics.split(',')
+
+        self.fields: list[JavaField] = []
+        self.interfaces: Set[JavaInterface] = set()
+        self.nested: dict[str, JavaClassOrInterface] = {}
+        self.generics: Optional[list[str]] = generics
+        self.methods: list[JavaMethod] = []
+
+        self.imports: Set[str] = set()
+        self.expose_fields: Optional[str] = None
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}('{self.name}')"
+
+    def __str__(self):
+        return self.declaration
 
 
 class JavaPackage:
     """A named namespace in which top-level types are defined.
     
     A package in Java is not much more than a dotted name.
+    It may contain (top-level) declarations of classes and
+    interfaces (see JLS 17 7.3, 7.6).
     """
+    def __init__(self, name: str, types:Iterable[JavaClassOrInterface]=()):
+        """Create a package and optionally add types.
 
-    def __init__(self, name: str, source=None, types: Optional[Iterable[JavaType]] = None):
+        name : of the package to create.
+        types : an iterable of types to add.
+        """
+        if not isinstance(name, str):
+            raise TypeError(f"Package name must be a string, not {name!r}.")
+
         self.name = name
-        self.source = source # TODO make this a writer object?
-        self.types: "dict[str, JavaType]" = {} if types is None \
-                else {t.name:t for t in types}
+        self.types: dict[str, JavaClassOrInterface] = {}
+        for t in types:
+            self.add(t)
+
+    def __str__(self):
+        return self.name
+
+    def __repr__(self):
+        return f"JavaPackage('{self.name}')"
+
+    def __getitem__(self, key) -> JavaClassOrInterface:
+        return self.types[key]
 
     def __contains__(self, item:str):
         return item in self.types
 
-    def add(self, type: "JavaType"):
+    def add(self, type: JavaClassOrInterface):
         """Add the type to this namespace
         
-        The type must not be a nested type or already in another
-        package.
+        type (JavaType): to add must not be a nested type or already
+            in another package.
         """
         name = type.name
 
-        if type.nest is not None:
-            raise KeyError(f"Type {name} is nested in {type.nest.name}")
-
-        if (pkg:= type.package) is not self:
-            raise KeyError(f"Type {name} already in {pkg.name}")
-        elif pkg is None:
-            # Not sure this is ever necessary, but is harmless
-            type._package = self
+        if (p:=type.package) is not self:
+            if p is None:
+                type._parent = self
+            else:
+                # p is some other package or a class with no package
+                raise KeyError(f"Type {name} is already in {p!r}")
 
         # type points at this package. Point back.
         if (existing:= self.types.get(name)) is None:
@@ -290,30 +355,15 @@ class JavaPackage:
         elif existing is not type:
             raise KeyError(f"{name} is already defined in {self.name}")
 
-    def add_all(self, types: "Iterable[JavaType]"):
+        return type
+
+    def add_all(self, types: Iterable[JavaClassOrInterface]):
         for t in types:
             self.add(t)
 
-    def get(self, name: str) -> "JavaType":
+    def get(self, name: str) -> JavaClassOrInterface | None:
         """Return type by this name or None if not in namespace"""
         return self.types.get(name)
-
-# Add class members representing primitives and java.lang 
-JavaPackage.PRIMITIVES = JavaPackage("Java primitives", types= \
-        # _JAVA_PRIMITIVES maps each primitive p to its boxed type b.
-        (JavaType(p, is_primitive=True) for p in _JAVA_PRIMITIVES.keys()),
-)
-JavaPackage.JAVA_LANG = JavaPackage("java.lang", types= \
-    itertools.chain(
-        # _JAVA_PRIMITIVES maps each primitive p to its boxed type b.
-        # TODO Make these proper types (JavaClass etc.)
-        (JavaType(p, {'final'}) for p in _JAVA_PRIMITIVES.values()),
-        # And for good measure ...
-        (JavaType(name, {'final'}) for name in ["String", ])
-))
-JavaPackage.JAVA_UTIL = JavaPackage("java.util", types= \
-    (JavaType(name, {'final'}) for name in ["List", "Map", "Set"])
-)
 
 
 class JavaContext:
@@ -322,7 +372,7 @@ class JavaContext:
     We group together here some configuration information for a round
     of code generation, and the set of packages into which we generate
     class definitions, or that contain pre-existing data types we refer
-    to from our own code (like prinitives, the types in java.lang or
+    to from our own code (like primitives, the types in java.lang or
     our own core classes).
 
     Packages contain top-level types (classes, interfaces and enums)
@@ -333,17 +383,17 @@ class JavaContext:
     As generation proceeds, the entire description of the code,
     and related configuration (like line width) is attached to the
     current JavaContext object. This saves us from creating mutable
-    data at module global level accessible outside our control to
-    other modules.
+    data at module global level and accessible outside our control to
+    from modules.
     """
     def __init__(self):
         self.packages = {}
 
         # Standard packages
-        self.add_package(JavaPackage.PRIMITIVES)
         self.add_package(JavaPackage.JAVA_LANG)
+        self.add_package(JavaPackage.JAVA_UTIL)
 
-    def add_package(self, package: JavaPackage, types: Iterable[JavaType] =None):
+    def add_package(self, package: JavaPackage) -> JavaPackage:
         """Register a package in the context.
         
         Multiple registrations of the same package are allowed,
@@ -355,6 +405,7 @@ class JavaContext:
             self.packages[name] = package
         elif p is not package:
             raise ValueError(f"a different package is already called {name}")
+        return package
 
     def get_package(self, name:str) -> JavaPackage|None:
         """Retrieve a package by name (or None if not found)"""
@@ -406,13 +457,12 @@ class JavaMember(JavaDeclarable, JavaModifiersMixin):
     """
     def __init__(
             self,
-            java_name: str,
-            java_type: str,
+            name: str,
+            type: str,
             *,
             comment: Optional[str] = None,
     ):
-        super().__init__(java_name, java_type,
-                         comment=comment)
+        super().__init__(name, type, comment=comment)
 
     # def create_optional_clone(self) -> 'JavaVariable':
     #     """
@@ -580,14 +630,14 @@ class JavaVariable(JavaDeclarable):
 
     def __init__(
             self,
-            java_name: str,
-            java_type: str,
+            name: str,
+            type: str,
             init_value: Optional[str] = None,
             *,
             comment: Optional[str] = None,
             is_final: bool = False,
     ):
-        super().__init__(java_name, java_type, comment=comment)
+        super().__init__(name, type, comment=comment)
         self.init_value = init_value
         self.is_final = is_final
 
@@ -996,7 +1046,7 @@ class JavaMemoizedMethod(JavaMethod):
             cls: 'JavaClass',
             name: str,
             java_return_type: str,
-            modifiers: Iterable[str] = ('public',),
+            modifiers: Iterable[str] = _PUBLIC,
             args: Optional[JavaVariable|list[JavaVariable]] = None,
             body: Optional[str|list[str]|Callable] = None,
             *,
@@ -1153,7 +1203,7 @@ class JavaMemoizedParserMethod(JavaMemoizedMethod):
         return code
 
 
-class JavaClass:
+class JavaClass(JavaClassOrInterface):
     """
     Represents a Java class and allows you to write the class to file.
     """
@@ -1161,36 +1211,22 @@ class JavaClass:
     def __init__(
             self,
             name: str,
-            base_cls = None,
-            package: Optional[str] = None,
-            visitable: bool = True,
+            modifiers: Iterable[str] = (),
+            base: "Optional[JavaClass]" = None,
             *,
             comment: Optional[str] = None,
             generics: Optional[list[str]|str] = None,
-            modifiers: Iterable = frozenset()
+            visitable: bool = True,
     ):
-        self.name = name
-        self.base_cls = base_cls if base_cls != '' else None
-        self.package = package
+        super().__init__(name, modifiers, comment=comment, generics=generics)
+
+        self.base = base
         self.visitable: bool = visitable
         self.constructor = JavaConstructor(self, ('public',))
-        if isinstance(generics, str):
-            generics = generics.split(',')
-        self.comment = comment      # type: Optional[str]
-        self.fields: list[JavaField] = []
-        self.interfaces = set()     # type: Set[JavaInterface]
-        self.methods = []           # type: list[JavaMethod]
-        self.imports = set()        # type: Set[str]
-        self.nested_cls = {}        # type: dict[str, JavaClass]
-        self.generics = generics    # type: Optional[list[str]]
-        self.modifiers = set(modifiers)  # type: set
-        self.expose_fields = None   # type: Optional[str]
 
-    def __repr__(self):
-        return f"{self.__class__.__name__}('{self.name}')"
+        self.imports: Set[str] = set()       
 
-    def __str__(self):
-        return self.declaration
+        self.expose_fields: Optional[str] = None  
 
     def add(self, item):
         """
@@ -1205,7 +1241,7 @@ class JavaClass:
             self.fields.append(item)
             self.constructor.add(JavaVariable.fromField(item))
         elif isinstance(item, JavaClass):
-            self.nested_cls[item.name] = item
+            self.nested[item.name] = item
         elif isinstance(item, (list, set, tuple)):
             for i in item:
                 self.add(i)
@@ -1244,8 +1280,8 @@ class JavaClass:
         """
         Returns a (possibly empty) list of all fields, including those of base classes.
         """
-        if isinstance(self.base_cls, JavaClass):
-            return self.fields + self.base_cls.all_fields
+        if isinstance(self.base, JavaClass):
+            return self.fields + self.base.all_fields
         else:
             return self.fields
 
@@ -1254,23 +1290,23 @@ class JavaClass:
         """
         Returns a (possibly empty) list of all fields defined in the base class.
         """
-        if isinstance(self.base_cls, JavaClass):
-            return self.base_cls.all_fields
+        if isinstance(self.base, JavaClass):
+            return self.base.all_fields
         else:
             return []
 
     @property
     def declaration(self) -> str:
-        if isinstance(self.base_cls, JavaClass):
-            base_cls = ' extends ' + self.base_cls.name
-        elif self.base_cls:
-            base_cls = ' extends ' + str(self.base_cls)
+        if isinstance(self.base, JavaClass):
+            extends_decl = ' extends ' + self.base.name
+        elif self.base:
+            extends_decl = ' extends ' + str(self.base)
         else:
-            base_cls = ''
+            extends_decl = ''
         if self.interfaces:
-            interfaces = ' implements ' + ', '.join(i.name for i in self.interfaces)
+            implements_decl = ' implements ' + ', '.join(i.name for i in self.interfaces)
         else:
-            interfaces = ''
+            implements_decl = ''
         lines = []
         if self.package:
             lines.append(f"package {self.package};\n")
@@ -1280,7 +1316,7 @@ class JavaClass:
             lines.append('')
         prefix = (' '.join(m for m in _JAVA_MODIFIERS if m in self.modifiers) + ' ') if self.modifiers else ''
         generics = f"<{', '.join(self.generics)}>" if self.generics else ''
-        lines.append(f"{self.get_comment()}{prefix}class {self.name}{generics}{base_cls}{interfaces} {{")
+        lines.append(f"{self.get_comment()}{prefix}class {self.name}{generics}{extends_decl}{implements_decl} {{")
         # Add fields
         for field in self.fields:
             lines.append(field.declaration)
@@ -1291,9 +1327,9 @@ class JavaClass:
             lines.append(value_decls)
             lines.append('')
         # Add any nested classes (if there are any)
-        if self.nested_cls:
+        if self.nested:
             lines.append('')
-            for cls in self.nested_cls.values():
+            for cls in self.nested.values():
                 decl = cls.declaration.replace('\n', '\n  ')
                 lines.append('  ' + decl)
                 lines.append('')
@@ -1328,7 +1364,7 @@ class JavaClass:
         for method in self.methods:
             if method.name == name:
                 return method
-        return self.nested_cls.get(name, None)
+        return self.nested.get(name, None)
 
     def get_comment(self) -> str:
         """
@@ -1350,17 +1386,17 @@ class JavaClass:
         """
         Returns `True` if this class has a base class.
         """
-        return self.base_cls is not None
+        return self.base is not None
 
     @property
     def base_class_name(self) -> Optional[str]:
         """
         Returns the name of the base class if there is any or `None` otherwise.
         """
-        if isinstance(self.base_cls, str):
-            return self.base_cls
+        if isinstance(self.base, str):
+            return self.base
         else:
-            return getattr(self.base_cls, 'name', None)
+            return getattr(self.base, 'name', None)
 
     def save_to_file(self, path: Optional[Path] = None, generator: Optional[str] = None):
         """
@@ -1376,106 +1412,35 @@ class JavaClass:
             f.write(self.declaration)
 
 
-class JavaPseudoEnum(JavaClass):
-    """
-    This is not really an enum as we need the ability to have a specific base class.
-    """
-
-    def __init__(self, name: str, base_cls: str|JavaClass|None = None, package: Optional[str] = None, **kwds):
-        super().__init__(name, base_cls, package, visitable=False, **kwds)
-        self.values = []            # type: list[tuple[str, list]]
-        self.add(JavaField('name', 'String', is_final=True, is_private=True))
-        self.add(JavaMethod(self, ('public',), 'String', 'toString', body='return this.name;'))
-        self.add(JavaMethod(self, ('public',), name, 'valueOf', JavaVariable('s', 'String'), body=self._get_valueOf_method))
-
-    def add(self, item):
-        if isinstance(item, str):
-            self.add_value(item, [])
-        else:
-            super().add(item)
-
-    def add_value(self, value: str, args: Optional[list] = None):
-        if args is None:
-            args = []
-        if isinstance(value, str) and value != '':
-            for i, (n, a) in enumerate(self.values):
-                if n == value:
-                    self.values[i] = (value, args)
-                    return
-        self.values.append( (value, args) )
-
-    def _get_valueOf_method(self) -> str:
-        """
-        Creates and returns the code body for the `valueOf`-method.
-        """
-        code = []
-        for (value, _) in self.values:
-            code.append(f"if (s.equals(\"{value}\"))\n      return {value};")
-        code.append("throw new IllegalArgumentException(s);")
-        return '    ' + '\n    '.join(code)
-
-    def _get_values(self) -> str:
-        """
-        Creates the code for the value definitions that will be inserted into the class.
-        """
-        code = []
-        for (value, args) in self.values:
-            args = [f"\"{value}\""] + args
-            code.append(f"  public static final {self.name} {value} = new {self.name}({', '.join(args)});")
-        return '\n'.join(code)
-
-
-class JavaVisitor(JavaClass):
-    """
-    Represents an actual visitor.  Simply add any classes that should be
-    visited by this visitor, and it will create a method doing so.
-    """
-    def __init__(self, name: str, base_cls: str|JavaClass|None = None, package: Optional[str] = None, **kwds):
-        super().__init__(name, base_cls, package, visitable=False, **kwds)
-
-    def add_visit_method(self, item: JavaClass):
-        """Add a method implementation corresponding to the class"""
-        self.methods.append(
-            JavaMethod(self, ('public',), 'void', 'visit', JavaVariable('node', item.name),
-                       body='// TODO visit fields of a ' + repr(item))
-        )
-
-
-class JavaInterface:
+class JavaInterface(JavaClassOrInterface):
+    # TODO make this consistent with Java Language
+    # The construction from a class seems important,
+    # but the comment seems preoccupied that alone.
+    # Maybe a classmethod is needed?
     """
     Represents a Java interface.
 
-    The interface can hold fields and methods (`JavaField` and `JavaMethod` above).  However, it will translate the
-    fields to getters and setters, and it will only include public and non-static members.  That is, private and
-    static members as well as constructors are simply ignored.  This way, you can easily append all fields and methods
-    from a class to an interface without having to worry which ones are actually public.
+    An interface can hold fields and methods (`JavaField` and
+    `JavaMethod`).
+
+    When constructed from a JavaClass as proptotype ...    
+    it will translate the fields to getters
+    and setters, and it will only include public and non-static
+    members. That is, private and static members as well as
+    constructors are simply ignored. This way, you can easily append
+    all fields and methods from a class to an interface without having
+    to worry which ones are actually public.
     """
 
     def __init__(
             self,
             name: str,
-            package: Optional[str] = None,
+            modifiers: Iterable[str] = (),
             *,
             comment: Optional[str] = None,
             generics: Optional[list[str]] = None,
-            modifiers: Iterable[str] = frozenset()
     ):
-        self.name = name
-        self.package = package
-        self.comment = comment
-        self.generics = generics
-        self.modifiers = set(modifiers)  # type: Set[str]
-
-
-        self.fields = []            # type: list[JavaField]
-        self.methods = []           # type: list[JavaMethod]
-        self.imports = set()        # type: Set[str]
-
-    def __repr__(self):
-        return f"{self.__class__.__name__}('{self.name}')"
-
-    def __str__(self):
-        return self.declaration
+        super().__init__(name, modifiers, comment=comment, generics=generics)
 
     def add(self, item):
         if isinstance(item, JavaMethod):
@@ -1503,7 +1468,6 @@ class JavaInterface:
                     self.add(o)
         else:
             raise ValueError(f"cannot add values from '{other}' to Java interface")
-
 
     def find(self, name: str):
         """
@@ -1574,22 +1538,101 @@ class JavaInterface:
             f.write(self.declaration)
 
 
+class JavaPseudoEnum(JavaClass):
+    """
+    This is not really an enum as we need the ability to have a specific base class.
+    """
+
+    def __init__(
+            self,
+            name: str,
+            modifiers: Iterable[str] = (),
+            base: str|JavaClass|None = None,
+            **kwds
+        ):
+        # TODO Deal with visitable at ASDL level. (Not Java idea.)
+        super().__init__(name, modifiers, base, visitable=False, **kwds)
+
+        self.values: list[tuple[str, list]] = []
+
+        self.add(JavaField('name', 'String', is_final=True, is_private=True))
+        self.add(JavaMethod(self, ('public',), 'String', 'toString', body='return this.name;'))
+        self.add(JavaMethod(self, ('public',), name, 'valueOf', JavaVariable('s', 'String'), body=self._get_valueOf_method))
+
+    def add(self, item):
+        if isinstance(item, str):
+            self.add_value(item, [])
+        else:
+            super().add(item)
+
+    def add_value(self, value: str, args: Optional[list] = None):
+        if args is None:
+            args = []
+        if isinstance(value, str) and value != '':
+            for i, (n, a) in enumerate(self.values):
+                if n == value:
+                    self.values[i] = (value, args)
+                    return
+        self.values.append( (value, args) )
+
+    def _get_valueOf_method(self) -> str:
+        """
+        Creates and returns the code body for the `valueOf`-method.
+        """
+        code = []
+        for (value, _) in self.values:
+            code.append(f"if (s.equals(\"{value}\"))\n      return {value};")
+        code.append("throw new IllegalArgumentException(s);")
+        return '    ' + '\n    '.join(code)
+
+    def _get_values(self) -> str:
+        """
+        Creates the code for the value definitions that will be inserted into the class.
+        """
+        code = []
+        for (value, args) in self.values:
+            args = [f"\"{value}\""] + args
+            code.append(f"  public static final {self.name} {value} = new {self.name}({', '.join(args)});")
+        return '\n'.join(code)
+
+
+class JavaVisitor(JavaClass):
+    """
+    Represents an actual visitor. Add the classes for which there
+    should be a visit*() method by calls to add_visit_method().
+    """
+    def __init__(
+            self,
+            name: str,
+            base:JavaClass = None,
+            **kwds
+    ):
+        super().__init__(name, _PUBLIC, base, visitable=False, **kwds)
+
+    def add_visit_method(self, item: JavaClass):
+        """Add a method implementation corresponding to the class"""
+        self.methods.append(
+            JavaMethod(self, _PUBLIC, 'void', 'visit', JavaVariable('node', item.name),
+                       body='// TODO visit fields of a ' + repr(item))
+        )
+
+
 class JavaVisitorInterface(JavaInterface):
     """
-    This is a specialised version of the interface for creating visitors.  Simply add any classes that should be
-    visited by this visitor, and it will create the methods for you.
+    Represents the interface visitors must implement. Add the classes
+    for which there should be a visit*() method by calls to
+    add_visit_method().
     """
 
     def add_visit_method(self, item: JavaClass):
         """Add a method implementation corresponding to the class"""
         self.methods.append(
-            JavaMethod(self, ('public',), 'void', 'visit', JavaVariable('node', item.name))
+            JavaMethod(self, _PUBLIC, 'void', 'visit', JavaVariable('node', item.name))
         )
         item.methods.append(
-            JavaMethod(item, ('public',), 'void', 'accept', JavaVariable('visitor', self.name),
+            JavaMethod(item, _PUBLIC, 'void', 'accept', JavaVariable('visitor', self.name),
                        body = 'visitor.visit(this);')
         )
-
 
 
 class JavaCodeScope:
@@ -1686,42 +1729,77 @@ def to_java_name(name: str, *, prefix=None,
         java_name += '_'
     return java_name
 
-# We need a set of all reserved names in order to avoid Java keywords
-# and identifiers commonly appearing unqualified in the code.
-_JAVA_RESERVED_NAMES = set(_JAVA_KEYWORDS) | set(_JAVA_MODIFIERS) | \
-    set(JavaPackage.PRIMITIVES.types.keys()) | \
-    set(JavaPackage.JAVA_LANG.types.keys()) | \
-    set(_JAVA_UBIQUITOUS_NAMES)
 
 
-def default_value_for_java_type(java_type: str) -> str:
+@dataclass
+class PrimitiveInfo:
+    primitive: JavaType
+    boxed: JavaClass
+
+
+def _define_primitives() -> dict[str, PrimitiveInfo]:
+    def box(name: str, boxed_name: str, default: str='null') -> tuple[str, PrimitiveInfo]:
+        primitive = JavaType(name, default)
+        boxed = JavaClass(boxed_name, _PUBLIC_FINAL)
+        return name, PrimitiveInfo(primitive, boxed)
+    return dict([
+        box('boolean', 'Boolean', 'false'),
+        box('byte', 'Byte','0'),
+        box('char', 'Character', "'\\u0000'"),
+        box('int', 'Integer','0'),
+        box('long', 'Long','0L'),
+        box('short', 'Short','0'),
+        box('double', 'Double','0.'),
+        box('float', 'Float','0.f'),
+    ])
+
+_JAVA_PRIMITIVES = _define_primitives()
+
+def default_value_for_java_type(name: str) -> str:
     """
     Returns a default initialisation value for the given type.  Unless it is a primitive type, this will simply
     be `null`.  The value is always returned as a string (Java code).
     """
-    return _JAVA_DEFAULT_VALUES.get(java_type, 'null')
+    pb = _JAVA_PRIMITIVES.get(name)
+    if pb is not None:
+        return pb.primitive.default_value
+    else:
+        return 'null'
 
 
-# Used by `default_value_for_java_type`
-_JAVA_DEFAULT_VALUES = {
-    'boolean': 'false',
-    'byte': '0',
-    'char': '\'\\u0000\'',
-    'double': '0.0d',
-    'float': '0.0f',
-    'int': '0',
-    'long': '0L',
-    'short': '0',
-    'String': 'null',
-}
+# Add standard package "java.lang" to JavaPackage
+JavaPackage.JAVA_LANG = JavaPackage("java.lang", types= \
+    itertools.chain(
+        # _JAVA_PRIMITIVES maps each primitive p to its boxed type b.
+        (info.boxed for info in _JAVA_PRIMITIVES.values()),
+        # And for good measure ...
+        (JavaClass(name, _PUBLIC_FINAL) for name in ["Object", "String", ])
+))
+
+# Add standard package "java.util" to JavaPackage
+JavaPackage.JAVA_UTIL = JavaPackage("java.util", types= \
+    (JavaType(name, _PUBLIC_FINAL) for name in ["List", "Map", "Set"])
+)
+
+
+# Add to reserved names those in the further spaces now defined.
+_JAVA_RESERVED_NAMES = frozenset(
+    itertools.chain(
+        _JAVA_RESERVED_NAMES,
+        _JAVA_PRIMITIVES.keys(),
+        JavaPackage.JAVA_LANG.types.keys(),
+        JavaPackage.JAVA_UTIL.types.keys(),
+    )
+)
+
 
 
 def main():
     # Here is a simple class with some fields and methods
-    jc = JavaClass('Test', 'Ancestor')
-    jc.add_field('caption', 'String').is_final = True
-    jc.add_field('posX', 'int').is_optional = True
-    jc.add_field('posY', 'int').is_optional = True
+    jc = JavaClass('Test', (), 'Ancestor')
+    jc.add_field('caption', 'String').modifiers.add('final')
+    jc.add_field('posX', 'int') # .is_optional = True
+    jc.add_field('posY', 'int') # .is_optional = True
     jm = jc.add_method('show')
     jm.add('this.visible = true;')
     jc.add(JavaMemoizedMethod(jc, 'eval', 'int', [JavaVariable('code', 'String')],
@@ -1745,3 +1823,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
