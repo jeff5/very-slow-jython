@@ -8,24 +8,32 @@ in Jython.
 """
 
 from argparse import ArgumentParser
+from contextlib import AbstractContextManager
 from typing import Callable, Optional
 from pathlib import Path
-import re
+import itertools
 
 import sys
 
 import asdl
 
 from codegen.javagen import (
-    JavaPackage,
     JavaClass,
+    JavaClassOrInterface,
     JavaContext,
-    JavaPseudoEnum,
     JavaField,
+    JavaMethod,
+    JavaPackage,
+    JavaType,
+    JavaVariable,
+    default_value_for_java_type,
+    reserved_name,
+)
+from codegen.javagen import JAVA_PRIMITIVES, PUBLIC, LIST, LIST_IMPL
+from codegen.pegtypes import (
+    JavaPseudoEnum,
     JavaVisitor,
     JavaVisitorInterface,
-    default_value_for_java_type,
-    to_java_name,
 )
 
 from codegen.cache import CodeTranslationCache, function_encoder, function_decoder
@@ -35,6 +43,59 @@ CORE_PACKAGE = 'org.python.core'  # --core-package option default
 AST_PACKAGE = 'org.python.internal.ast'
 BASE_TYPE = 'AST'  # all non-enum AST classes extend this class
 OUTPUT_DIR = 'build/generated/sources/pegen/java/main'  # --output-dir default
+
+
+
+def to_java_name(name: str, *, prefix=None,
+                 start_with_upper: Optional[bool] = None,
+                 suffix=None) -> str:
+    """
+    Translate ASDL/Python identifier in 'snake case' to 'camel case'.
+
+    Options allow the caller to specify a prefix and a suffix on the
+    name. `start_with_upper`, if given and not None, determines the
+    case of the first letter of the result (after the optional prefix).
+    Letters following '_' in the original are made uppercase.
+
+    If the final result would be a reserved word (Java keywords and
+    some others), an underscore `_` will be appended.
+    """
+    def add(s:str, m:Callable[[str], str]):
+            """Apply m to first letter of s and add to segments"""
+            r = m(c:=s[0])
+            if r == c:
+                # Add s unchanged
+                segments.append(s)
+            else:
+                # Add initial letter transformed and rest of s (if any)
+                segments.append(r)
+                if len(s) > 1:
+                    segments.append(s[1:])
+
+    segments = []  # parts to concatenate finally
+
+    if prefix is not None:
+        segments.append(prefix)
+
+    first_segment = True
+    for s in name.split('_'):
+        if s:
+            if first_segment and start_with_upper is not None:
+                # start_with_upper decides case of first letter
+                add(s, str.upper if start_with_upper else str.lower)
+            else:
+                # everywhere else we capitalise
+                add(s, str.upper)
+        first_segment = False
+
+    if suffix is not None:
+        segments.append(suffix)
+
+    # Concatenate and keyword check
+    java_name = ''.join(segments)
+    if reserved_name(java_name) or java_name in JavaPackage.JAVA_UTIL:
+        java_name += '_'
+    return java_name
 
 
 class AsdlJavaContext(JavaContext):
@@ -66,8 +127,8 @@ class AsdlJavaContext(JavaContext):
             core_package (string): package name of Jython core classes
             ast_package (string): package name of AST classes
             base_type (string): name of base class of AST classes
-            input_maps (Path): location (directory) of C-Java maps to read
-            output_maps (Path): path to C-Java maps to write
+            input_maps (Path): (directory) of C-Java maps to read
+            output_maps (Path): (directory) for C-Java maps to write
             generator (string): a string from which to deduce the tool
                 used to create files. Usually __file__ will do.
         """
@@ -76,16 +137,18 @@ class AsdlJavaContext(JavaContext):
 
         self.core_package = self.add_package(JavaPackage(core_package))
         self.ast_package = self.add_package(JavaPackage(ast_package))
+        self.base_type = JavaClass(base_type, PUBLIC)
 
-        self.base_type = base_type
         self.generator = AsdlJavaContext._generator_name(generator)
         self._ast_path = None  # meaning not computed/created
-        # NamingVisitor initialises C-Java maps from files here:
+
+        # Symbol table NamingVisitor fills and DefiningVisitor uses:
+        self.asdl_java_map: dict[str, JavaType] = dict()
+
+        # NamingVisitor initialises C-Java translations from here:
         self.input_maps = input_maps
-        # NamingVisitor writes files here to assist semi-mechanical translation:
+        # ...and writes updated C-Java translations here:
         self.output_maps = output_maps
-        # NamingVisitor fills and StructVisitor uses:
-        self.asdl_java_map: dict[str, str]
 
     @staticmethod
     def _generator_name(generator: Optional[str]) -> Optional[str]:
@@ -121,6 +184,14 @@ class AsdlJavaContext(JavaContext):
             self._ast_path.mkdir(parents=True, exist_ok=True)
         return self._ast_path
 
+    def write_ast_package(self):
+        """
+        Writes all generated Java-classes in pkg to disk.
+        """
+        path = self.get_package_path()
+        for type in self.ast_package.types.values():
+            type.save_to_file(path, self.generator)
+
 
 def get_c_type(name):
     """Return a string for the C name of the type.
@@ -145,34 +216,42 @@ def is_simple(sum_type):
 
     return not (
         sum_type.attributes or
-        any(constructor.fields for constructor in sum_type.types)
+            any(constructor.fields for constructor in sum_type.types)
     )
 
 
 class NamingVisitor(asdl.VisitorBase):
     """
-    Visitor to survey the names used in AST elements in C and Java.
+    Visitor to survey the names used for AST elements.
 
     We survey the types defined (and constructor names), to
     ensure we encounter them before the fields or attributes that
     may use these types.
+    
+    In fact, we do more than collect the names: we create type objects
+    (instances of JavaType) that will eventually describe the Java
+    implementation of each type of AST node. This is because when we
+    encounter them in a second pass, as an argument/field we shall
+    need the type of the object itself. At this stage, there is little
+    more to those objects than a name.
     """
 
     # ASDL's 4 built in types are: identifier, string, int, and constant
     _ASDL_JAVA_TYPE = dict(
-        identifier='String',
-        string='String',
-        int='int',
-        constant='Object',
+        identifier = JavaPackage.JAVA_LANG['String'],
+        string = JavaPackage.JAVA_LANG['String'],
+        int = JAVA_PRIMITIVES['int'].primitive,
+        constant = JavaPackage.JAVA_LANG['Object'],
     )
     assert set(_ASDL_JAVA_TYPE.keys()) == set(asdl.builtin_types)
 
     def __init__(self, context: AsdlJavaContext):
         super().__init__()
         self.context = context
+
         # Map name in Python.asdl to Java type (primitive, class or enum)
-        self.asdl_map = context.asdl_java_map = dict(
-            NamingVisitor._ASDL_JAVA_TYPE)
+        context.asdl_java_map.update(NamingVisitor._ASDL_JAVA_TYPE)
+
         # Translation helpers from CPython to Java (e.g. in actions):
         self.translations = CodeTranslationCache('types', 'exprs',
                                                  cache_file_suffix=".c_java_map")
@@ -183,192 +262,273 @@ class NamingVisitor(asdl.VisitorBase):
         self.expr_map = self.translations.exprs
         self.function_map = self.translations.functions
 
+        # Currently defining this top-level ASDL type:
+        self.current_asdl_type: asdl.Type = None
 
-    def add_asdl(self, asdl_name: str, java_name: str):
-        self.asdl_map[asdl_name] = java_name
+    def add_asdl_type(self, cls: JavaType):
+        """Add ASDL type realised by given JavaType to table"""
+        if (t:=self.current_asdl_type):
+            t.java_type = cls
+            self.context.asdl_java_map[t.name] = cls
+            self.current_asdl_type = None
 
-    def add_type(self, c_name: str, java_name: str):
-        self.type_map[c_name] = java_name
+    # def add_type(self, c_name: str, java_name: str):
+    #     self.type_map[c_name] = java_name
 
-    def add_expr(self, c_expr: str, java_expr: str):
-        self.expr_map[c_expr] = java_expr
+    # def add_expr(self, c_expr: str, java_expr: str):
+    #     self.expr_map[c_expr] = java_expr
 
-    def add_function(self, c_name: str, c_args: dict[str, str], java_name: str, java_args: dict[str, str]):
-        self.function_map[c_name] = (c_args, java_name, java_args)
+    # def add_function(self, c_name: str, c_args: dict[str, str], java_name: str, java_args: dict[str, str]):
+    #     self.function_map[c_name] = (c_args, java_name, java_args)
 
-    def visitModule(self, mod: asdl.Module):
+    def visitModule(self, mod):
         for dfn in mod.dfns:
             self.visit(dfn)
 
-    def visitType(self, t: asdl.Type):
-        self.visit(t.value, t.name)
+    def visitType(self, type: asdl.Type):
+        # An ASDL Type is one top-level definition that may be a Sum
+        # or Product, which will decide the Java class for t.
+        self.current_asdl_type = type
+        self.visit(type.value)
 
-    def visitSum(self, sum: asdl.Sum, name: str):
-        if is_enum := is_simple(sum):
-            # The sum is represented by an enum. "Constructors" are constants.
-            java_name = to_java_name(
-                name, prefix='_', start_with_upper=True)
+    def visitSum(self, sum: asdl.Sum):
+        # An ASDL Sum defines t by |-separated parts
+        sum.is_simple = is_simple(sum)
+        name = self.current_asdl_type.name
+        base = self.context.base_type
+        if sum.is_simple:
+            # The parts have no arguments, so the sum is represented
+            # by an enum and the "Constructors" are constants.
+            java_name = to_java_name(name, prefix='_', start_with_upper=True)
+            cls = JavaPseudoEnum(java_name, PUBLIC, base)
         else:
             # The sum is represented by an abstract class.
-            java_name = to_java_name(
-                name, prefix='AST', start_with_upper=True)
-        self.add_asdl(name, java_name)
-        # CPython has a corresponding type name_ty
-        self.add_type(f'{name}_ty', java_name)
-        # Find the names of concrete sub-types or enum constants.
-        for cons in sum.types:
-            self.visit(cons, is_enum, java_name)
+            java_name = to_java_name(name, prefix='AST', start_with_upper=True)
+            cls = JavaClass(java_name, ('public', 'abstract'), base)
 
-    def visitConstructor(self, cons: asdl.Constructor, is_enum: bool, qualifier: str):
-        name = cons.name
-        java_name = to_java_name(name)
-        # TODO Java class (c|sh)ould be nested and name qualified
-        self.add_asdl(name, java_name)
-        if is_enum:
-            # CPython has an enum constant called name, that in Java
-            # is also an enum constant scoped by the qualifier.
-            self.add_expr(name, f'{qualifier}.{java_name}')
-        else:
-            # CPython has a factory _PyAST_name returning name_ty,
-            # that in Java becomes a constructor call.
-            self.add_function(f'_PyAST_{name}', {}, f'AST.{java_name}', {})
+        self.context.ast_package.add(cls)
+        self.add_asdl_type(cls)
+        # No need to visit the constructors
 
-    def visitProduct(self, product: asdl.Product, name: str):
+    def visitProduct(self, product: asdl.Product):
+        # An ASDL Product defines t by a sequence of fields
         # A product is represented by a concrete (non-nested) class
+        name = self.current_asdl_type.name
         java_name = to_java_name(name, start_with_upper=True)
-        self.add_asdl(name, java_name)
-        # CPython has a corresponding type name_ty
-        self.add_type(f'{name}_ty', java_name)
-        # CPython has a factory returning name_ty called:
-        self.add_function(f'_PyAST_{name}', {}, f'AST.{java_name}', {})
-
-
-# Shorthands for modifier specifications
-_PUBLIC = ('public',)
+        cls = JavaClass(java_name, PUBLIC)
+        self.context.ast_package.add(cls)
+        self.add_asdl_type(cls)
+        # No need to visit the fields
 
 
 class DefiningVisitor(asdl.VisitorBase):
     """
     Visitor to generate classes and enums for the AST.
 
-    This relies on a mapping of the names of ASDL types to Java,
+    This relies on a mapping of the names of ASDL types to Java types,
     that has been stored in the context object by a NamingVisitor.
     """
-
     def __init__(self, context: AsdlJavaContext):
         super().__init__()
         self.context = context
+
         self.ast_package = context.ast_package
-        self.cls_stack = [context.base_type]
-        self.default_visitor = JavaVisitor("ASTDefaultVisitor")
+
+        self.default_visitor = JavaVisitorInterface("DefaultVisitor")
         self.ast_package.add(self.default_visitor)
-        self.visitor_stack = [(self.cls_stack[0], self.default_visitor)]
-        self.java_classes = [self.default_visitor]
 
-    def write_java_classes(self):
-        """
-        Writes all generated Java-classes to disk.
-        """
-        ctx = self.context
-        path = ctx.get_package_path()
-        generator = ctx.generator
-        for jc in self.java_classes:
-            jc.save_to_file(path, generator)
+        # Each non-simple sum type creates a base class for the class
+        # created by each of its constructors, while the other node
+        # classes extend the base_type. This stack remembers the
+        # nesting sequence during the walk. (Only reaches 3 deep.)
+        self.cls_stack: list[JavaClassOrInterface] = [context.base_type]
 
-    def begin_class(self, name: str,
-                    cls_type: Callable[..., JavaClass] = JavaClass,
-                    create_visitor: bool = False):
+        # Currently defining this top-level ASDL type:
+        self.current_asdl_type: asdl.Type = None
 
-        base_cls = self.cls_stack[-1]
-
-        cls = cls_type(name, _PUBLIC, base=base_cls)
-        self.cls_stack.append(cls)
-        self.java_classes.append(cls)
-        self.ast_package.add(cls)
-
-        if cls.visitable:
-            for (_, visitor) in self.visitor_stack:
-                visitor.add_visit_method(cls)
-
-        if create_visitor:
-            # Create visitor interface specific to type (e.g. ExprVisitor)]
-            iface = JavaVisitorInterface(name + 'Visitor', _PUBLIC)
-            self.visitor_stack.append((cls, iface))
-            self.java_classes.append(iface)
-            self.ast_package.add(iface)
-            # The default visitor implements this interface too
-            self.default_visitor.add_interface(iface)
-
-        return cls
-
-    def end_class(self):
-        cls = self.cls_stack.pop()
-        if self.visitor_stack and self.visitor_stack[-1][0] == cls:
-            self.visitor_stack.pop()
-
-    def get_java_type(self, asdl_type_name: str, is_seq: bool = False) -> str:
-        """Map an ASDL type to its Java type"""
-        if is_seq:
-            # or PyList ?
-            return self.get_java_type(asdl_type_name) + '[]'
-        return self.context.asdl_java_map[asdl_type_name]
+        # The default visitor interface is always under work. If a
+        # companion interface exists for the current top-level ASDL
+        # type, it is this one:
+        self.current_visitor: JavaVisitorInterface = None
 
     @property
     def current_class(self):
+        """The most recently begun Java class"""
         return self.cls_stack[-1]
+
+    def begin_class_new(self, cls: JavaClass):
+        """Push to AST classes stack used in the walk"""
+
+        self.cls_stack.append(cls)
+
+        # Add visit method to in progress visitor
+        if (v:=self.current_visitor):
+            v.add_visit_method(cls)
+
+    def end_class(self):
+        """Pop from class and visitor stacks used in the walk"""
+        cls = self.cls_stack.pop()
+
+
+    class ClassContext(AbstractContextManager):
+        """A context manager to define self.current_class"""
+        def __init__(self, outer: "DefiningVisitor", cls: JavaClassOrInterface):
+            self.outer = outer
+            self.cls = cls
+
+        def __enter__(self) -> JavaClass:
+            """Push to AST classes stack used in the walk"""
+            outer = self.outer
+            cls = self.cls
+            outer.cls_stack.append(cls)
+            # Add visit method to in progress visitor
+            if (v:=outer.current_visitor):
+                v.add_visit_method(cls)
+            return cls
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            """Pop from AST classes stack"""
+            outer = self.outer
+            assert outer.cls_stack
+            cls = outer.cls_stack.pop()
+
+    def ast_class(self, cls: JavaClass) -> "DefiningVisitor.ClassContext":
+        """Make the given class the focus for definition
+        
+        Use this method as a context manager, within which scope the
+        given class will be the self.current_class, and become the
+        focus for adding members as we process ASDL fields and
+        constructors. The previous current class will be restored on
+        exit from the context.
+        """
+        return DefiningVisitor.ClassContext(self, cls)        
+
+
+    class VisitorContext(AbstractContextManager):
+        """A context manager to define self.current_visitor"""
+        def __init__(self, outer: "DefiningVisitor"):
+            self.outer = outer
+
+        def __enter__(self):
+            outer = self.outer
+
+            assert isinstance(outer.current_asdl_type.value, asdl.Sum)
+            assert not outer.current_asdl_type.value.is_simple
+            assert outer.current_visitor is None
+
+            # Create companion visitor for type (e.g. ASTExprVisitor)
+            self.cls = outer.current_asdl_type.java_type
+            iface = JavaVisitorInterface(self.cls.name + 'Visitor', PUBLIC)
+            outer.ast_package.add(iface)
+
+            outer.current_visitor = iface
+
+            # The default visitor extends this interface too
+            dv = outer.default_visitor
+            dv.extends(iface)
+            # ... and has a visit method specialised to cls
+            dv.add(JavaMethod('visit', None, PUBLIC, args=[JavaVariable('node', self.cls)]))
+            return iface
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            outer = self.outer
+            assert outer.current_asdl_type.java_type is self.cls
+            outer.current_visitor = None
+
+    def new_visitor(self):
+        """Create a companion visitor for the current ASDL type
+        
+        Use this method as a context manager, within which scope a
+        newly-created AST visitor will be the self.current_visitor,
+        and become the focus for adding visit methods as we process
+        ASDL constructors. The current top-level type has to be a Sum.
+        The previous current visitor must be None, which will be the
+        state again on exit from the context.
+        """
+        # TODO rethink current_visitor not None but default
+        # ... so that visit methods are added there instead.
+        return DefiningVisitor.VisitorContext(self)        
+
+    def get_java_type(self, asdl_name: str, is_seq: bool = False) -> JavaType:
+        """Map an ASDL type to its Java type
+        
+        This method consults a table of top-level and ASDL built-in
+        types to find the Java type representing representing it.
+        The type may be incomplete at this point. In the case of a
+        sequence field, a type will be found or created by binding
+        List<E> to the type representing elements.
+        """
+        if is_seq:
+            element_type = self.get_java_type(asdl_name)
+            return LIST.bind(element_type)
+        return self.context.asdl_java_map[asdl_name]
 
     def visitModule(self, mod):
         for dfn in mod.dfns:
             self.visit(dfn)
 
     def visitType(self, type):
-        self.visit(type.value, type.name)
+        self.current_asdl_type = type
+        self.visit(type.value)
 
-    def visitSum(self, sum, asdl_name):
-        if is_simple(sum):
-            self.sum_as_enum(sum, asdl_name)
-        else:
-            self.sum_with_constructors(sum, asdl_name)
+    def visitSum(self, sum: asdl.Sum):
+        # Top level of ASDL, so type was created in naming pass
+        with self.ast_class(self.current_asdl_type.java_type) as cls:
+            if sum.is_simple:
+                self.sum_as_enum(sum)
+            else:
+                self.sum_with_constructors(sum)
 
-    def sum_as_enum(self, sum, asdl_name):
-        java_name = self.get_java_type(asdl_name)
-        cls = self.begin_class(java_name, JavaPseudoEnum)
-        for field in sum.types:
-            cls.add(field.name)
-        self.end_class()
+    def sum_as_enum(self, sum: asdl.Sum):
+        cls = self.current_class
+        assert isinstance(cls, JavaPseudoEnum)
+        # The sum.types list names the enum constants.
+        for t in sum.types:
+            cls.add(t.name)
 
-    def sum_with_constructors(self, sum, asdl_name):
-        java_name = self.get_java_type(asdl_name)
-        cls = self.begin_class(java_name, JavaClass, True)
+    def sum_with_constructors(self, sum: asdl.Sum):
+        cls = self.current_class
+        assert isinstance(cls, JavaClass)
+
+        # Add the type's attributes to this base class
         for field in sum.attributes:
             type = self.get_java_type(field.type)
             init = default_value_for_java_type(type)
-            cls.add(JavaField(field.name, type, init))
-        for t in sum.types:
-            self.visit(t)
-        self.end_class()
+            cls.add(JavaField(field.name, type, PUBLIC, value=init))
 
-    def visitConstructor(self, cons):
-        cls = self.begin_class(self.get_java_type(cons.name))
-        for field in cons.fields:
-            self.visit(field)
-        self.end_class()
+        # Every non-simple sum creates a companion visitor.
+        with self.new_visitor():
+            # Declare a method for visting each sub-class
+            for t in sum.types:
+                self.visit(t)
 
-    def visitField(self, field):
-        java_type = self.get_java_type(field.type, field.seq)
-        self.current_class.add(
-            JavaField(field.name, java_type, is_optional=field.opt))
+    def visitConstructor(self, cons: asdl.Constructor):
+        base = self.current_asdl_type.java_type
+        java_name = to_java_name(cons.name)
+        with self.ast_class(JavaClass(java_name, PUBLIC, base)) as cls:
+            # TODO make cls a static nested class in base instead
+            self.ast_package.add(cls)
+            for field in cons.fields:
+                self.visit(field)
 
-    def visitProduct(self, product, asdl_name):
-        cls = self.begin_class(self.get_java_type(asdl_name))
-        for field in product.fields:
-            self.visit(field)
-        for field in product.attributes:
-            # rudimentary attribute handling
-            type = self.get_java_type(field.type)
-            assert type in asdl.builtin_types, type
-            cls.add(JavaField(field.name, type))
-        self.end_class()
+    def visitField(self, field: asdl.Field):
+        cls = self.current_class
+        java_type = self.get_java_type(field.type)
+        if field.seq:
+            java_type = LIST.bind(java_type)            
+            cls.imports.update([LIST, LIST_IMPL])
+        cls.add(
+            JavaField(field.name, java_type, PUBLIC, is_optional=field.opt))
+
+    def visitProduct(self, product):
+        # Top level of ASDL, so type was created in naming pass
+        with self.ast_class(self.current_asdl_type.java_type) as cls:
+            assert isinstance(cls, JavaClass)
+            for field in product.fields:
+                self.visit(field)
+            for field in product.attributes:
+                type = self.get_java_type(field.type)
+                cls.add(JavaField(field.name, type, PUBLIC))
 
 
 def main(context: AsdlJavaContext, input_file: str, dump_module=False):
@@ -397,7 +557,7 @@ def main(context: AsdlJavaContext, input_file: str, dump_module=False):
 
     # Express the definitions as Java source.
     print("Writing output to", context.get_package_path())
-    definitions.write_java_classes()
+    context.write_ast_package()
 
 
 if __name__ == "__main__":

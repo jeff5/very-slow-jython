@@ -54,6 +54,30 @@ _JAVA_KEYWORDS = {
 # primitives and those from "java.lang" and "java.util".
 _JAVA_RESERVED_NAMES = set(_JAVA_KEYWORDS) | set(_JAVA_MODIFIERS)
 
+def reserved_name(name:str) -> bool:
+    """Reserved names are keywords, primitives, or in java.lang"""
+    return name in _JAVA_RESERVED_NAMES
+
+def resolve_name(given: "Optional[str|JavaType]") -> "JavaType":
+    """Resolve a name to a type in primitives or standard packages
+    
+    Most times we hope to receive a JavaType, but sometimes it is
+    convenient to supply a string, meaning a primitive or a type from
+    java.lang or java.util, or None meaning void.
+    """
+    if given is None:
+        return VOID
+    elif isinstance(given, JavaType):
+        return given
+    elif isinstance(given, str):
+        if (type := JAVA_PRIMITIVES.get(given)):
+            return type.primitive
+        else:
+            for pkg in (JavaPackage.JAVA_LANG, JavaPackage.JAVA_UTIL):
+                if (type := pkg.get(given)):
+                    return type
+    raise ValueError(f"unable to resolve {given!r} to a standard Java type")
+
 
 def checked_java_name(name: str) -> str:
     """Return the name argument if a valid Java name.
@@ -69,11 +93,11 @@ def checked_java_name(name: str) -> str:
 
     if not isinstance(name, str):
         raise TypeError("name must be a string")
-    allowed = re.compile(r"[a-zA-Z_$][a-zA-Z_0-9$]*")
+    allowed = re.compile(r"[a-zA-Z_$][a-zA-Z_0-9$<,>]*")
     if not (allowed.fullmatch(name)):
         raise ValueError(f"A Java name contains only letters, digits and '_' ('{name}')")
 
-    if name in _JAVA_RESERVED_NAMES:
+    if reserved_name(name):
         # Diagnose name clashes with pre-defined packages.
         disallow_in("JAVA_LANG")
         disallow_in("JAVA_UTIL")
@@ -121,9 +145,9 @@ class JavaModifiers(set):
         self._check(self)
 
 # Shorthands for modifier specifications
-_PUBLIC = ('public',)
-_PUBLIC_FINAL = ('public', 'final')
-_PUBLIC_STATIC = ('public', 'static')
+PUBLIC = ('public',)
+PUBLIC_FINAL = ('public', 'final')
+PUBLIC_STATIC = ('public', 'static')
 
 
 class JavaClassModifiers(JavaModifiers):
@@ -229,6 +253,24 @@ class JavaType:
     def __repr__(self):
         return f"{self.__class__.__name__}({self.name!r})"
 
+    def __str__(self):
+        # In an f-string {type} should mean type.name as a string
+        return self.name
+
+    def __hash__(self):
+        return hash(self.qualname)
+
+    def __eq__(self, other):
+        return self is other
+
+    @property
+    def qualname(self)->str:
+        """Qualified (dotted) Java name of class/interface"""
+        if (p := self._parent) is None or (p is JavaPackage.JAVA_LANG):
+            return self.name
+        else:
+            return '.'.join([self._parent.qualname, self.name])
+
     @property
     def package(self) -> "JavaPackage|None":
         """Package ontaining this type"""
@@ -254,6 +296,34 @@ class JavaType:
         return self._default_value if self.is_primitive else "null"
 
 
+class JavaTypeParameter:
+    """
+    A Java type parameter is a variable on a class, interface or a method.
+    """
+    def __init__(self, name: str):
+        self.name = name
+        self.base = OBJECT
+        self.bounds = set()
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.name!r})"
+
+    def __str__(self):
+        return f"{self.name}"
+
+    def extends(self, base: "JavaClassOrInterface | JavaTypeParameter"):
+        assert isinstance(base, JavaClass)
+        self.base = base
+        return self
+
+    def bound(self, iface: "JavaInterface"):
+        assert isinstance(iface, JavaInterface)
+        self.bounds.add(iface)
+        return self
+
+
+
+
 class JavaClassOrInterface(JavaType, JavaModifiersMixin):
     """
     Common properties of classes and interfaces.
@@ -271,30 +341,54 @@ class JavaClassOrInterface(JavaType, JavaModifiersMixin):
             *,
             comment: Optional[str] = None,
             parent: "Optional[JavaClassOrInterface]" = None,
-            generics: Optional[list[str]|str] = None,
+            generics: Iterable[JavaTypeParameter] = (),
     ):
         assert parent is None or isinstance(parent, JavaClassOrInterface)
         super().__init__(name, "null", comment=comment, parent=parent)
 
         self.modifiers = JavaClassModifiers(modifiers)
 
-        if isinstance(generics, str):
-            generics = generics.split(',')
-
         # TODO make fields and methods dict
         self.fields: list[JavaField] = []
         self.methods: list[JavaMethod] = []
         self.nested: dict[str, JavaClassOrInterface] = {}
-        self.generics: Optional[list[str]] = generics
+        self.generics = list(generics)
+        self.bindings: dict[tuple, JavaClassOrInterface] = None
 
         self.imports: Set[str] = set()
         self.expose_fields: Optional[str] = None
 
-    def __repr__(self):
-        return f"{self.__class__.__name__}('{self.name}')"
+    @property
+    def is_interface(self):
+        return isinstance(self, JavaInterface)
 
-    def __str__(self):
-        return self.name
+    def bind(self, *types: "Iterable[JavaClassOrInterface]"):
+
+        if not isinstance(types, tuple):
+            types = tuple(types)
+
+        if not all(isinstance(t, JavaClassOrInterface) for t in types):
+            raise TypeError("Bound values must be classes/interfaces")
+        if len(self.generics) != len(types):
+            raise ValueError(f"Number of types {len(types)} does not match generic {self.generics}")
+
+        if self.bindings is None:  # Lazily created
+            self.bindings = {}
+
+        if (existing:=self.bindings.get(types)) is not None:
+            # We have we seen this one before
+            return existing
+        else:
+            # Make up a name for the bound class
+            name = f"{self.name}<{','.join(t.name for t in types)}>"
+
+            if self.is_interface:
+                cls = JavaInterface(name, self.modifiers)
+            else:
+                cls = JavaClass(name, self.modifiers)
+            self.bindings[types] = cls
+
+        return cls
 
 
 class JavaPackage:
@@ -318,11 +412,22 @@ class JavaPackage:
         for t in types:
             self.add(t)
 
+    @property
+    def qualname(self)->str:
+        """Qualified (dotted) Java name of package"""
+        return self.name
+
     def __str__(self):
         return self.name
 
     def __repr__(self):
         return f"JavaPackage('{self.name}')"
+
+    def __hash__(self):
+        return hash(self.name)
+
+    def __eq__(self, other):
+        return self is other
 
     def __getitem__(self, key) -> JavaClassOrInterface:
         return self.types[key]
@@ -390,7 +495,7 @@ class JavaContext:
 
         # Standard packages
         self.add_package(JavaPackage.JAVA_LANG)
-        self.add_package(JavaPackage.JAVA_UTIL)
+        #self.add_package(JavaPackage.JAVA_UTIL)
 
     def add_package(self, package: JavaPackage) -> JavaPackage:
         """Register a package in the context.
@@ -411,21 +516,6 @@ class JavaContext:
         return self.packages.get(name)
 
 
-def _resolve(given: str | JavaType) -> JavaType:
-    """Resolve a name to a type in primitives or standard packages"""
-    if isinstance(given, JavaType):
-        return given
-    elif isinstance(given, str):
-        type = JAVA_PRIMITIVES.get(given)
-        if type:
-            return type.primitive
-        for pkg in (JavaPackage.JAVA_LANG, JavaPackage.JAVA_UTIL):
-            type = pkg.get(given)
-            if type:
-                return type
-    raise ValueError(f"unable to resolve {given!r} to a standard Java type")
-
-
 class JavaDeclarable:
     """
     Any (supported) entity that would need declaration.
@@ -437,12 +527,12 @@ class JavaDeclarable:
     def __init__(
             self,
             name: str,
-            type: JavaType | str,
+            type: JavaType | str | None,
             *,
             comment: Optional[str] = None
     ):
         self.name = checked_java_name(name)
-        self.type = _resolve(type)
+        self.type = resolve_name(type)
         self.comment = comment
 
     def __repr__(self):
@@ -472,7 +562,7 @@ class JavaMember(JavaDeclarable, JavaModifiersMixin):
     def __init__(
             self,
             name: str,
-            type: JavaType | str,
+            type: JavaType | str | None,
             modifiers: JavaModifiers,
             *,
             comment: Optional[str] = None,
@@ -492,8 +582,8 @@ class JavaMember(JavaDeclarable, JavaModifiersMixin):
 
 class JavaField(JavaMember):
     """
-    A field member of a class. Fields are members with a value
-    that must be given initially if they are final.
+    A field member of a class. Fields are class members
+    that must be given a value if they are final.
     """
     def __init__(
             self,
@@ -677,21 +767,18 @@ class JavaVariable(JavaDeclarable):
         """
         Returns a parameter declaration, i.e. without the initialisation (if there is any).
         """
-        return f"{self.type} {self.name}"
+        return f"{self.type.name} {self.name}"
 
 
 class JavaMethod(JavaMember):
     """
-    Represents a Java method (or constructor via the subclass JavaConstructor).
+    Represents a Java method (or constructor by extension).
     """
-
     def __init__(
-            # TODO simplify and re-order. cls better set by add()?
             self,
-            cls: 'JavaClass|JavaInterface',
-            modifiers: Iterable[str],
-            return_type: JavaType|str,
             name: str,
+            return_type: Optional[JavaType|str] = None,
+            modifiers: Iterable[str] = (),
             args: Optional[JavaVariable|list[JavaVariable]] = None,
             body: Optional[str|list[str]|Callable] = None,
             *,
@@ -700,22 +787,12 @@ class JavaMethod(JavaMember):
 
             is_override: Optional[bool] = None
     ):
-        return_type = _resolve(return_type)
         super().__init__(name, return_type, JavaMethodModifiers(modifiers), comment=comment)
-
-        self.cls = cls
 
         if isinstance(generics, str):
             generics = generics.split(',')
         self.generics = generics
-
         self.modifiers = JavaMethodModifiers(modifiers)
-
-        # TODO eliminate in favour of distinct JavaConstructor
-        if self.is_constructor and return_type is None:
-            self.java_return_type = name
-        else:
-            self.java_return_type = return_type if return_type is not None else 'void'
 
         if args is None:
             args = []
@@ -730,75 +807,8 @@ class JavaMethod(JavaMember):
             is_override = name in _JAVA_DEFAULT_METHODS
         self.is_override = is_override
 
-    def __repr__(self):
-        return f"{self.__class__.__name__}({self.cls!r}, {self.name!r}, {self.java_return_type!r})"
-
     def __str__(self):
         return self._get_head() + ';'
-
-    def _get_args(self, n: Optional[int] = None) -> str:
-        """
-        Returns the list of arguments where `n` specifies the number of maximum number of arguments to include.  This
-        allows you to easily get the argument lists for overloaded variants.
-        """
-        if self.all_args:
-            if isinstance(n, int) and 0 <= n <= len(self.all_args):
-                return ', '.join(a.param_decl for a in self.all_args[:n])
-            else:
-                return ', '.join(a.param_decl for a in self.all_args)
-        else:
-            return ''
-
-    def _get_body(self) -> str:
-        if isinstance(self.body, (list, tuple)):
-            body = [
-                item.generate_code() if hasattr(item, 'generate_code') else item for item in self.body
-            ]
-            return '    ' + '\n    '.join(body)
-        elif isinstance(self.body, str):
-            return '    ' + self.body
-        elif self.is_constructor and self.body is None:
-            # Automatically create a body for the constructor
-            code = []
-            if self.cls.has_base_class:
-                base_fields = self.cls.base_fields
-                super_args = ', '.join(a.name for a in base_fields)
-                code.append(f"super({super_args});")
-            for a in self.args:
-                code.append(f"this.{a.name} = {a.name};")
-            return '    ' + '\n    '.join(code)
-        elif callable(self.body):
-            return self.body()
-        else:
-            return ''
-
-    def _get_head(self) -> str:
-        p = 'public ' if self.is_public else 'private '
-        if self.is_constructor:
-            return f"{p}{self.name}({self._get_args()})"
-        else:
-            s = 'static ' if self.is_static else ''
-            generics = f"<{','.join(self.generics)}> " if self.generics else ''
-            return f"{p}{s}{generics}{self.java_return_type} {self.name}({self._get_args()})"
-
-    def _get_iface_head(self, n: int) -> str:
-        generics = f"<{','.join(self.generics)}> " if self.generics else ''
-        return f"{generics}{self.java_return_type} {self.name}({self._get_args(n)});"
-
-    def get_comment(self) -> str:
-        """
-        Returns the comment associated with this object or the empty string.
-        """
-        if comment := self.comment:
-            comment = comment.strip()
-            if comment[0] == '/':
-                return f"  {comment}\n"
-            elif '\n' in comment:
-                return '  /* ' + comment.replace('\n', '\n   * ') + '\n   */\n'
-            else:
-                return '  // ' + comment + '\n'
-        else:
-            return ''
 
     def add(self, item):
         """
@@ -822,6 +832,42 @@ class JavaMethod(JavaMember):
         else:
             raise ValueError(f"cannot add item to Java method: '{item}'")
 
+    def _get_head(self) -> str:
+        p = 'public ' if self.is_public else 'private '
+        s = 'static ' if self.is_static else ''
+        generics = f"<{','.join(self.generics)}> " if self.generics else ''
+        return f"{p}{s}{generics}{self.type} {self.name}({self._get_args()})"
+
+    def _get_iface_head(self, n: int) -> str:
+        generics = f"<{','.join(self.generics)}> " if self.generics else ''
+        return f"{generics}{self.type} {self.name}({self._get_args(n)});"
+
+    def _get_body(self) -> str:
+        if isinstance(self.body, (list, tuple)):
+            body = [
+                item.generate_code() if hasattr(item, 'generate_code') else item for item in self.body
+            ]
+            return '    ' + '\n    '.join(body)
+        elif isinstance(self.body, str):
+            return '    ' + self.body
+        elif callable(self.body):
+            return self.body()
+        else:
+            return ''
+
+    def _get_args(self, n: Optional[int] = None) -> str:
+        """
+        Returns the list of arguments where `n` specifies the number of maximum number of arguments to include.  This
+        allows you to easily get the argument lists for overloaded variants.
+        """
+        if self.all_args:
+            if isinstance(n, int) and 0 <= n <= len(self.all_args):
+                return ', '.join(a.param_decl for a in self.all_args[:n])
+            else:
+                return ', '.join(a.param_decl for a in self.all_args)
+        else:
+            return ''
+
     @property
     def all_args(self) -> list[JavaVariable]:
         """
@@ -838,6 +884,7 @@ class JavaMethod(JavaMember):
         return f"{self.get_comment()}  {o}{self._get_head()} {{\n{self._get_body()}\n  }}"
 
     def get_all_declarations(self) -> str:
+        # TODO Don't deal with overloading like this.
         """
         If some arguments are optional, this will create a number of different method declarations/implementations.
         Otherwise, the result will be the same as from `declaration`.
@@ -853,8 +900,8 @@ class JavaMethod(JavaMember):
             s = 'static ' if self.is_static else ''
             o = '@Override\n  ' if self.is_override else ''
             generics = f"<{','.join(self.generics)}> " if self.generics else ''
-            head = f"{o}{p}{s}{generics}{self.java_return_type} {self.name}"
-            ret = ('return ' if self.java_return_type != 'void' else '') + self.name
+            head = f"{o}{p}{s}{generics}{self.type} {self.name}"
+            ret = ('return ' if self.type != 'void' else '') + self.name
 
             decls = [ self.declaration ]
 
@@ -897,7 +944,7 @@ class JavaMethod(JavaMember):
 
     @property
     def is_constructor(self) -> bool:
-        return isinstance(self.cls, JavaClass) and self.cls.name == self.name
+        return isinstance(self, JavaConstructor)
 
 
 class JavaConstructor(JavaMethod):
@@ -922,15 +969,25 @@ class JavaConstructor(JavaMethod):
             comment: Optional[str] = None,
             generics: Optional[list[str]|str] = None
     ):
-        super().__init__(cls, modifiers, cls, cls.name, args, body,
+        super().__init__(cls.name, cls, modifiers, args, body,
                          comment=comment, generics=generics,
                          is_override=False)
+        self.cls = cls
 
     def __repr__(self):
-        return f"{self.__class__.__name__}({self.cls!r}, {self.name!r}, {self.java_return_type!r})"
+        return f"{self.__class__.__name__}({self.cls!r}, {self.name!r}, {self.type!r})"
 
     def __str__(self):
         return self._get_head() + ';'
+
+    def _get_head(self) -> str:
+        p = 'public ' if self.is_public else 'private '
+        return f"{p}{self.name}({self._get_args()})"
+
+    def _get_iface_head(self, n: int) -> str:
+        assert False # TODO never in a constructor
+        generics = f"<{','.join(self.generics)}> " if self.generics else ''
+        return f"{generics}{self.type} {self.name}({self._get_args(n)});"
 
     def _get_body(self) -> str:
         if isinstance(self.body, (list, tuple)):
@@ -955,14 +1012,6 @@ class JavaConstructor(JavaMethod):
         else:
             return ''
 
-    def _get_head(self) -> str:
-        p = 'public ' if self.is_public else 'private '
-        return f"{p}{self.name}({self._get_args()})"
-
-    def _get_iface_head(self, n: int) -> str:
-        generics = f"<{','.join(self.generics)}> " if self.generics else ''
-        return f"{generics}{self.java_return_type} {self.name}({self._get_args(n)});"
-
     @property
     def all_args(self) -> list[JavaVariable]:
         """
@@ -976,6 +1025,7 @@ class JavaConstructor(JavaMethod):
             return self.args
 
     def get_all_declarations(self) -> str:
+        # TODO Don't deal with overloading like this.
         """
         If some arguments are optional, this will create a number of
         differently long method declarations/implementations.
@@ -1021,104 +1071,6 @@ class JavaConstructor(JavaMethod):
         """
         return None
 
-# TODO Fix Memoized* types currently broken by changed signatures 
-
-class JavaMemoizedMethod(JavaMethod):
-    """
-    A memoized method 'wraps' the actual method and stores any results (other than 'null') in a cache to be
-    retrieved later if the method is called with the same argument.
-
-    You should specify a hash_arg that is used to write and look up the memoization.  Otherwise, the function will
-    simply go for the first argument, which is most probably not what you want, but serves the purpose of showing
-    how it works.
-    """
-
-    def __init__(
-            self,
-            cls: 'JavaClass',
-            name: str,
-            java_return_type: str,
-            modifiers: Iterable[str] = _PUBLIC,
-            args: Optional[JavaVariable|list[JavaVariable]] = None,
-            body: Optional[str|list[str]|Callable] = None,
-            *,
-            comment: Optional[str] = None,
-            hash_arg: Optional[str] = None,
-            hash_j_type: Optional[str] = None,
-            is_override: Optional[bool] = None
-    ):
-        super().__init__(cls, modifiers, java_return_type, name, args, body, comment=comment,
-                         is_override=is_override)
-        self.hash_arg = hash_arg
-        self.hash_j_type = hash_j_type
-        self.memo_class = mc = JavaClass(
-            'Memo',
-            modifiers='private static'.split(),
-            generics=['U']
-        )
-        mc.add( JavaVariable('item', 'U', is_final=True, is_exposed=True) )
-        if cls:
-            cls.add(self.memo_class)
-            cls.imports.add('java.util.HashMap')
-            cls.imports.add('java.util.Map')
-
-    def _get_hash_arg_code(self) -> str:
-        if self.hash_arg and '=' in self.hash_arg:
-            return f"{self.hash_j_type} {self.hash_arg};"
-        else:
-            return ''
-
-    def _get_head_private(self) -> str:
-        s = 'static ' if self.is_static else ''
-        ret_type = self.java_return_type
-        return f"private {s}{ret_type} _{self.name}({self._get_args()})"
-
-    @property
-    def declaration(self) -> str:
-        """
-        Returns the full declaration of the function or method.
-        """
-        s = 'static ' if self.is_static else ''
-        o = '@Override\n  ' if self.is_override and not self.is_constructor else ''
-        if self.hash_j_type is None and self.args:
-            hash_j_type = self.args[0].type
-        else:
-            hash_j_type = self.hash_j_type
-        ret_type = JAVA_PRIMITIVES.get(self.java_return_type, self.java_return_type)
-        return f"\n  private {s}final Map<{hash_j_type}, Memo<{ret_type}>> " \
-               f"{self.name}_cache = new HashMap<>();\n" \
-               f"  {o}{self._get_head()} {{\n{self.get_memoization_body()}\n  }}\n" \
-               f"  {self._get_head_private()} {{\n{self._get_body()}\n  }}"
-
-    def get_memoization_body(self) -> str:
-        """
-        This method is responsible for generating the code that goes into the memoization part.
-        """
-        args = ', '.join([a.name for a in self.args])
-        if self.hash_arg:
-            hash_arg = self.hash_arg
-            if '=' in hash_arg:
-                hash_arg = hash_arg[:hash_arg.index('=')].strip()
-        elif self.args:
-            hash_arg = self.args[0].name
-        else:
-            raise ValueError("missing argument for memoization")
-        get_arg = self._get_hash_arg_code()
-        if get_arg: get_arg += '\n    '
-        ret_type = JAVA_PRIMITIVES.get(self.java_return_type, self.java_return_type)
-        code = f"    {get_arg}Memo<{ret_type}> info = {self.name}_cache.get({hash_arg});\n" \
-               f"    if (info != null) {{\n      return info.item;\n    }}\n" \
-               f"    {self.java_return_type} result = _{self.name}({args});\n"
-        # If the function returns a primitive type, we do not need to check whether the call was successful
-        if ret_type != self.java_return_type:
-            code += f"    {self.name}_cache.put({hash_arg}, new Memo<>(result));\n" \
-                    f"    return result;"
-        else:
-            code += \
-               f"    if (result != null) {{\n      {self.name}_cache.put({hash_arg}, new Memo<>(result));\n    }}\n" \
-               f"    return result;"
-        return code
-
 
 class JavaClass(JavaClassOrInterface):
     """
@@ -1132,7 +1084,7 @@ class JavaClass(JavaClassOrInterface):
             base: "Optional[JavaClass]" = None,
             *,
             comment: Optional[str] = None,
-            generics: Optional[list[str]|str] = None,
+            generics: list[str] = (),
             visitable: bool = True,
     ):
         super().__init__(name, modifiers, comment=comment, generics=generics)
@@ -1141,7 +1093,6 @@ class JavaClass(JavaClassOrInterface):
         self._implements: Set[JavaInterface] = set() # implements
 
         self.constructor = JavaConstructor(self, ('public',))
-        self.imports: Set[str] = set()       
 
         self.visitable: bool = visitable
         self.expose_fields: Optional[str] = None  
@@ -1187,13 +1138,13 @@ class JavaClass(JavaClassOrInterface):
         else:
             raise ValueError(f"cannot add {item!r} to Java class")
 
-    def add_field(self, name: str, j_type: str) -> JavaField:
-        var = JavaField(name, j_type)
+    def add_field(self, name: str, type: str) -> JavaField:
+        var = JavaField(name, type)
         self.add(var)
         return var
 
-    def add_method(self, name: str, return_j_type: str|None = None) -> JavaMethod:
-        method = JavaMethod(self, ('public',), return_j_type, name)
+    def add_method(self, name: str, return_type: Optional[JavaType|str] = None) -> JavaMethod:
+        method = JavaMethod(name, return_type, PUBLIC)
         self.add(method)
         return method
 
@@ -1241,51 +1192,51 @@ class JavaClass(JavaClassOrInterface):
             implements_decl = ' implements ' + ', '.join(i.name for i in self._implements)
         else:
             implements_decl = ''
-        lines = []
+        code = []
         if self.package:
-            lines.append(f"package {self.package};\n")
+            code.append(f"package {self.package};\n")
         if self.imports:
-            for i in sorted(self.imports):
-                lines.append(f"import {i};")
-            lines.append('')
+            for t in sorted(self.imports, key=lambda x: x.qualname):
+                code.append(f"import {t.qualname};")
+            code.append('')
         prefix = (' '.join(m for m in _JAVA_MODIFIERS if m in self.modifiers) + ' ') if self.modifiers else ''
         generics = f"<{', '.join(self.generics)}>" if self.generics else ''
-        lines.append(f"{self.get_comment()}{prefix}class {self.name}{generics}{extends_decl}{implements_decl} {{")
+        code.append(f"{self.get_comment()}{prefix}class {self.name}{generics}{extends_decl}{implements_decl} {{")
         # Add fields
         for field in self.fields:
-            lines.append(field.declaration)
-        lines.append('')
+            code.append(field.declaration)
+        code.append('')
         # If there are values to be included, get them (see `JavaPseudoEnum` below)
         gv = getattr(self, '_get_values', None)
         if gv and (value_decls := gv()):
-            lines.append(value_decls)
-            lines.append('')
+            code.append(value_decls)
+            code.append('')
         # Add any nested classes (if there are any)
         if self.nested:
-            lines.append('')
+            code.append('')
             for cls in self.nested.values():
                 decl = cls.declaration.replace('\n', '\n  ')
-                lines.append('  ' + decl)
-                lines.append('')
+                code.append('  ' + decl)
+                code.append('')
         # Add constructors if there are any fields (even by inheritance).
         if self.all_fields:
-            lines.append(self.constructor.get_all_declarations())
-            lines.append('')
+            code.append(self.constructor.get_all_declarations())
+            code.append('')
         # Add getters and setters
         for field in self.fields:
             if not field.is_private and not field.is_exposed:
-                lines.append(field.getter)
+                code.append(field.getter)
                 if not field.is_readonly:
-                    lines.append(field.setter)
+                    code.append(field.setter)
         # Add methods
         for method in self.methods:
-            lines.append(method.get_all_declarations())
+            code.append(method.get_all_declarations())
         # If the field names should we exposed by a specific method, we do that, too
         ef = self._create_expose_fields_method()
         if ef is not None:
-            lines.append(ef)
-        lines.append('}')
-        return '\n'.join(lines)
+            code.append(ef)
+        code.append('}')
+        return '\n'.join(code)
 
     def get_comment(self) -> str:
         """
@@ -1333,6 +1284,12 @@ class JavaClass(JavaClassOrInterface):
             f.write(self.declaration)
 
 
+# TODO devise a way to represent List<type> as a JavaClassOrInterface
+# This would have to be a (partially?) bound form of a generic type.
+# So that we can represent sequence types. The new type is managed
+# so we find the same object each time we need such a type with the
+# same generic and binding.
+
 class JavaInterface(JavaClassOrInterface):
     # TODO make this consistent with Java Language
     # The construction from a class seems important,
@@ -1359,7 +1316,7 @@ class JavaInterface(JavaClassOrInterface):
             modifiers: Iterable[str] = (),
             *,
             comment: Optional[str] = None,
-            generics: Optional[list[str]] = None,
+            generics: Iterable[str] = (),
     ):
         super().__init__(name, modifiers, comment=comment, generics=generics)
         self._extends: Set[JavaInterface] = set() # extends
@@ -1406,8 +1363,8 @@ class JavaInterface(JavaClassOrInterface):
         if self.package:
             code.append(f"package {self.package};\n")
         if self.imports:
-            for i in sorted(self.imports):
-                code.append(f"import {i};")
+            for t in sorted(self.imports, key=lambda x: x.qualname):
+                code.append(f"import {t.qualname};")
             code.append('')
         prefix = (' '.join(m for m in _JAVA_MODIFIERS if m in self.modifiers) + ' ') if self.modifiers else ''
         generics = f"<{','.join(self.generics)}>" if self.generics else ''
@@ -1463,7 +1420,8 @@ class JavaCodeScope:
     JavaCodeScope we can have small code blocks (in curly braces) that are added to the body of Java methods but not
     fully resolved and turned into code until the full code has been generated and is ready to be shipped to the file.
     """
-
+    # TODO Not used anywhere: consider removing support.
+    # Tests for 'generate_code' abound, but we seem never to define it.
     def __init__(self):
         self.body = None
         self.level = 0
@@ -1500,59 +1458,6 @@ class JavaCodeScope:
         return ''
 
 
-def to_java_name(name: str, *, prefix=None,
-                 start_with_upper: Optional[bool] = None,
-                 suffix=None) -> str:
-    """
-    Translate a Python identifier in 'snake case' to 'camel case'.
-
-    Options allow the caller to specify a prefix and a suffix on the
-    name. `start_with_upper`, if given and not None, determines the
-    case of the first letter of the result (after the optional prefix).
-    Letters following '_' in the original are made uppercase.
-
-    If the final result would be a reserved word (Java keywords and
-    some others), an underscore `_` will be appended.
-    """
-    def add(s:str, m:Callable[[str], str]):
-            """Apply m to first letter of s and add to segments"""
-            r = m(c:=s[0])
-            if r == c:
-                # Add s unchanged
-                segments.append(s)
-            else:
-                # Add initial letter transformed and rest of s (if any)
-                segments.append(r)
-                if len(s) > 1:
-                    segments.append(s[1:])
-
-    segments = []  # parts to concatenate finally
-
-    if prefix is not None:
-        segments.append(prefix)
-
-    first_segment = True
-    for s in name.split('_'):
-        if s:
-            if first_segment and start_with_upper is not None:
-                # start_with_upper decides case of first letter
-                add(s, str.upper if start_with_upper else str.lower)
-            else:
-                # everywhere else we capitalise
-                add(s, str.upper)
-        first_segment = False
-
-    if suffix is not None:
-        segments.append(suffix)
-
-    # Concatenate and keyword check
-    java_name = ''.join(segments)
-    if java_name in _JAVA_RESERVED_NAMES:
-        java_name += '_'
-    return java_name
-
-
-
 @dataclass
 class PrimitiveInfo:
     """
@@ -1569,7 +1474,7 @@ class PrimitiveInfo:
 def _define_primitives() -> dict[str, PrimitiveInfo]:
     def box(name: str, boxed_name: str, default: str='null') -> tuple[str, PrimitiveInfo]:
         primitive = JavaType(name, default)
-        boxed = JavaClass(boxed_name, _PUBLIC_FINAL)
+        boxed = JavaClass(boxed_name, PUBLIC_FINAL)
         return name, PrimitiveInfo(primitive, boxed)
     return dict([
         box('boolean', 'Boolean', 'false'),
@@ -1587,12 +1492,12 @@ def _define_primitives() -> dict[str, PrimitiveInfo]:
 JAVA_PRIMITIVES = _define_primitives()
 
 
-def default_value_for_java_type(name: str) -> str:
+def default_value_for_java_type(type: JavaType) -> str:
     """
     Returns a default initialisation value for the given type.  Unless it is a primitive type, this will simply
     be `null`.  The value is always returned as a string (Java code).
     """
-    pb = JAVA_PRIMITIVES.get(name)
+    pb = JAVA_PRIMITIVES.get(type.name)
     if pb is not None:
         return pb.primitive.default_value
     else:
@@ -1605,16 +1510,33 @@ JavaPackage.JAVA_LANG = JavaPackage("java.lang", types= \
         # _JAVA_PRIMITIVES maps each primitive p to its boxed type b.
         (info.boxed for info in JAVA_PRIMITIVES.values()),
         # And for good measure ...
-        (JavaClass(name, _PUBLIC_FINAL) for name in ["Object", "String", ])
+        (JavaClass(name, PUBLIC_FINAL) for name in ["Object", "String", ])
 ))
 
-# Add standard package "java.util" to JavaPackage
+
+
+# Represent standard package "java.util" as a JavaPackage
 JavaPackage.JAVA_UTIL = JavaPackage("java.util", types= \
     itertools.chain(
-        (JavaInterface(name, _PUBLIC) for name in ["List", "Map", "Set"]),
-        (JavaClass(name, _PUBLIC) for name in ["ArrayList"])
+        (JavaInterface(name, PUBLIC, generics=['E']) for name in ["List", "Set"]),
+        (JavaInterface(name, PUBLIC, generics=['K','E']) for name in ["Map"]),
+        (JavaClass(name, PUBLIC, generics=['E']) for name in ["ArrayList"]),
+        (JavaInterface(name, PUBLIC, generics=['K','E']) for name in ["HashMap"]),
     )
 )
+
+
+# Shorthands for types
+VOID = JAVA_PRIMITIVES['void'].primitive
+
+OBJECT = JavaPackage.JAVA_LANG['Object']
+
+LIST: JavaInterface = JavaPackage.JAVA_UTIL['List']
+LIST_IMPL: JavaClass = JavaPackage.JAVA_UTIL['ArrayList']
+MAP: JavaInterface = JavaPackage.JAVA_UTIL['Map']
+MAP_IMPL: JavaClass = JavaPackage.JAVA_UTIL['HashMap']
+
+
 
 # Add to reserved names those in the further spaces now defined.
 _JAVA_RESERVED_NAMES = frozenset(
@@ -1622,7 +1544,7 @@ _JAVA_RESERVED_NAMES = frozenset(
         _JAVA_RESERVED_NAMES,
         JAVA_PRIMITIVES.keys(),
         JavaPackage.JAVA_LANG.types.keys(),
-        JavaPackage.JAVA_UTIL.types.keys(),
+        #JavaPackage.JAVA_UTIL.types.keys(),
     )
 )
 
