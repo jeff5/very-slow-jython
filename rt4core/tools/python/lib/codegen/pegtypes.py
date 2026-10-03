@@ -22,7 +22,7 @@ from collections.abc import Iterable
 from typing import Callable, Optional, TypeAlias
 
 from .javagen import (JavaClass, JavaClassOrInterface, JavaField,
-        JavaInterface, JavaMethod, JavaType, JavaVariable,
+        JavaInterface, JavaMethod, JavaType, JavaTypeParameter, JavaVariable,
         JAVA_PRIMITIVES, PUBLIC, PUBLIC_FINAL,
         LIST, LIST_IMPL, MAP, MAP_IMPL)
 
@@ -152,12 +152,8 @@ class JavaMemoizedMethod(JavaMethod):
                              args, body, comment=comment, is_override=is_override)
         self.hash_arg = hash_arg
         self.hash_type = hash_type
-        self.memo_class = mc = JavaClass(
-            'Memo',
-            modifiers=('private', 'static'),
-            generics=['U']
-        )
-        mc.add( JavaField('item', 'U', ('final',)) )
+        self.memo_class = mc = JavaClass('Memo', modifiers=('private', 'static'), generics=['U'])
+        mc.add( JavaField('item', mc.generics['U'], ('final',)) )
         if cls:
             cls.add(self.memo_class)
             cls.imports.add(MAP)
@@ -230,23 +226,22 @@ class JavaMemoizedParserMethod(JavaMemoizedMethod):
             cls: 'JavaClass',
             name: str,
             return_type: str,
+            modifiers: Iterable[str] = (),
             args: Optional[JavaVariable|Iterable[JavaVariable]] = None,
             body: Optional[str|Iterable[str]|Callable] = None,
             *,
             comment: Optional[str] = None,
             is_non_empty_loop: Optional[bool] = False,
-            is_static: Optional[bool] = False,
-            is_public: Optional[bool] = True,
             is_override: Optional[bool] = None
     ):
-        super().__init__(cls, name, return_type, args, body, comment=comment,
+        super().__init__(cls, name, return_type, modifiers, args, body, comment=comment,
                          hash_arg='m = this.mark()', hash_type='int',
-                         is_static=is_static, is_public=is_public, is_override=is_override)
+                         is_override=is_override)
         self.is_non_empty_loop = is_non_empty_loop
-        self.memo_class.add( JavaVariable('end_mark', 'int', is_exposed=True, is_final=True) )
-        self.memo_class.add( JavaMethod(self.memo_class, 'toString', 'String',
-                                        body='if (item != null)\n      return item.toString() + ":~" + end_mark;\n'
-                                             '    else\n      return "<null>:~" + end_mark;') )
+        self.memo_class.add( JavaField('end_mark', 'int', ('final',), is_exposed=True) )
+        self.memo_class.add( JavaMethod('toString', 'String', PUBLIC,
+                    body='if (item != null)\n      return item.toString() + ":~" + end_mark;\n'
+                            '    else\n      return "<null>:~" + end_mark;') )
 
     def get_memoization_body(self) -> str:
         """
@@ -307,10 +302,10 @@ def main():
     jc.add(JavaField('posY', 'int')) # .is_optional = True
     jc.add(jm:=JavaMethod('show', 'String', PUBLIC))
     jm.add('this.visible = true;')
-    # TODO Make memoized methods work again after signature and type changes.
     jc.add(JavaMemoizedMethod(jc, 'eval', 'int', PUBLIC, [JavaVariable('code', 'String')],
                               body='return Integer.parse(code);',
                               hash_arg='code', hash_type='String'))
+    # jc.add(JavaMemoizedParserMethod(jc, 'eval', 'int', PUBLIC, [JavaVariable('code', 'String')]))
     print_declaration(jc)
 
     # The interface is generated automatically from the class above

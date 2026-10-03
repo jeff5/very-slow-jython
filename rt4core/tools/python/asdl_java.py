@@ -38,12 +38,13 @@ from codegen.pegtypes import (
 
 from codegen.cache import CodeTranslationCache, function_encoder, function_decoder
 
+
+# Default values for the command line arguments
 CORE_PACKAGE = 'org.python.core'  # --core-package option default
 # --ast-package option supersedes
 AST_PACKAGE = 'org.python.internal.ast'
 BASE_TYPE = 'AST'  # all non-enum AST classes extend this class
 OUTPUT_DIR = 'build/generated/sources/pegen/java/main'  # --output-dir default
-
 
 
 def to_java_name(name: str, *, prefix=None,

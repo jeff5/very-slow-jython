@@ -232,19 +232,17 @@ class JavaType:
     modifiers       -- Java class modifiers
     default_value   -- of variable of this type
     comment         -- to appear in source
-    parent          -- containing class, package or None=primitive
+    parent          -- containing class, package or None
     """
     def __init__(
             self,
             name: str,
             default_value: str,
             *,
-            comment: Optional[str] = None,
             parent: "Optional[JavaClassOrInterface|JavaPackage]" = None,
     ):
         self.name = checked_java_name(name)
-        self.comment = comment
-        self._parent: Optional[JavaClassOrInterface|JavaPackage] = parent
+        self._parent = parent
         if isinstance(parent, JavaClassOrInterface):
             parent.nested[name] = self
         if default_value != "null":
@@ -273,7 +271,7 @@ class JavaType:
 
     @property
     def package(self) -> "JavaPackage|None":
-        """Package ontaining this type"""
+        """Package containing this type"""
         current = self
         while isinstance(p:=current._parent, JavaType):
             current = p
@@ -296,35 +294,65 @@ class JavaType:
         return self._default_value if self.is_primitive else "null"
 
 
-class JavaTypeParameter:
+class JavaReferenceType(JavaType):
+    """A class, interface, type variable or array type.
+    
+    This is essentially to specify the type is not primitive. The main
+    reason to introduce this class is to represent type parameters
+    distinctly from classes/interfaces.
     """
-    A Java type parameter is a variable on a class, interface or a method.
+    def __init__(
+            self,
+            name: str,
+            parent: "Optional[JavaClassOrInterface|JavaPackage]" = None,
+        ):
+        super().__init__(name, "null", parent=parent)
+
+
+class JavaTypeParameter(JavaReferenceType):
     """
-    def __init__(self, name: str):
-        self.name = name
-        self.base = OBJECT
-        self.bounds = set()
+    A Java type parameter introduces and bounds a type variable
+    
+    Its name is a variable used as a type in class, interface, method,
+    and constructor bodies, and are declared in the type parameter list
+    of a generic class or interface, method or constructor. We may supply
+    them when we create a JavaClass or JavaInterface.
+    """
+    def __init__(self, name: str, base: "Optional[JavaClass]" = None,
+            additional_bounds: Iterable["JavaInterface"] = ()):
+        super().__init__(name, parent=None)
+        self.base: JavaClass = OBJECT if base is None else base
+        self.additional_bounds = set(additional_bounds)
 
     def __repr__(self):
         return f"{self.__class__.__name__}({self.name!r})"
 
     def __str__(self):
-        return f"{self.name}"
+        return self.name
 
-    def extends(self, base: "JavaClassOrInterface | JavaTypeParameter"):
+    def extends(self, base: "JavaClass"):
         assert isinstance(base, JavaClass)
         self.base = base
         return self
 
     def bound(self, iface: "JavaInterface"):
         assert isinstance(iface, JavaInterface)
-        self.bounds.add(iface)
+        self.additional_bounds.add(iface)
         return self
 
+    @property
+    def declaration(self) -> str:
+        """Return the declaration of this type parameter"""
+        bounds = list(self.additional_bounds)
+        if self.base is not OBJECT:
+            bounds.insert(0, self.base)
+        if bounds:
+            return f"{self.name} extends {' & '.join(str(b) for b in bounds)}"
+        else:
+            return self.name
 
 
-
-class JavaClassOrInterface(JavaType, JavaModifiersMixin):
+class JavaClassOrInterface(JavaReferenceType, JavaModifiersMixin):
     """
     Common properties of classes and interfaces.
 
@@ -341,19 +369,28 @@ class JavaClassOrInterface(JavaType, JavaModifiersMixin):
             *,
             comment: Optional[str] = None,
             parent: "Optional[JavaClassOrInterface]" = None,
-            generics: Iterable[JavaTypeParameter] = (),
+            generics: Iterable[JavaTypeParameter|str] = (),
     ):
         assert parent is None or isinstance(parent, JavaClassOrInterface)
-        super().__init__(name, "null", comment=comment, parent=parent)
+        super().__init__(name, parent)
 
         self.modifiers = JavaClassModifiers(modifiers)
+        self.comment = comment
 
         # TODO make fields and methods dict
         self.fields: list[JavaField] = []
         self.methods: list[JavaMethod] = []
         self.nested: dict[str, JavaClassOrInterface] = {}
-        self.generics = list(generics)
-        self.bindings: dict[tuple, JavaClassOrInterface] = None
+
+        def param(g: str| JavaTypeParameter) -> JavaTypeParameter:
+            return g if isinstance(g, JavaTypeParameter) else JavaTypeParameter(g)
+
+        self.generics = {g:param(g) for g in generics}
+
+        # bindings map a particular assignment of type parameters to
+        # a specialisation of this generic type, forming a cache.
+        self.bindings: dict[tuple, JavaClassOrInterface] = \
+            dict() if self.generics else None
 
         self.imports: Set[str] = set()
         self.expose_fields: Optional[str] = None
@@ -364,6 +401,7 @@ class JavaClassOrInterface(JavaType, JavaModifiersMixin):
 
     def bind(self, *types: "Iterable[JavaClassOrInterface]"):
 
+        # Make types into a key we can use in self.bindings
         if not isinstance(types, tuple):
             types = tuple(types)
 
@@ -371,9 +409,6 @@ class JavaClassOrInterface(JavaType, JavaModifiersMixin):
             raise TypeError("Bound values must be classes/interfaces")
         if len(self.generics) != len(types):
             raise ValueError(f"Number of types {len(types)} does not match generic {self.generics}")
-
-        if self.bindings is None:  # Lazily created
-            self.bindings = {}
 
         if (existing:=self.bindings.get(types)) is not None:
             # We have we seen this one before
@@ -1200,7 +1235,7 @@ class JavaClass(JavaClassOrInterface):
                 code.append(f"import {t.qualname};")
             code.append('')
         prefix = (' '.join(m for m in _JAVA_MODIFIERS if m in self.modifiers) + ' ') if self.modifiers else ''
-        generics = f"<{', '.join(self.generics)}>" if self.generics else ''
+        generics = f"<{', '.join(map(str, self.generics.values()))}>" if self.generics else ''
         code.append(f"{self.get_comment()}{prefix}class {self.name}{generics}{extends_decl}{implements_decl} {{")
         # Add fields
         for field in self.fields:
@@ -1367,7 +1402,7 @@ class JavaInterface(JavaClassOrInterface):
                 code.append(f"import {t.qualname};")
             code.append('')
         prefix = (' '.join(m for m in _JAVA_MODIFIERS if m in self.modifiers) + ' ') if self.modifiers else ''
-        generics = f"<{','.join(self.generics)}>" if self.generics else ''
+        generics = f"<{','.join(self.generics.values())}>" if self.generics else ''
         code.append(f"{self.get_comment()}{prefix}interface {self.name}{generics} {{\n")
         # TODO interface extends ...
         for field in self.fields:
@@ -1513,6 +1548,9 @@ JavaPackage.JAVA_LANG = JavaPackage("java.lang", types= \
         (JavaClass(name, PUBLIC_FINAL) for name in ["Object", "String", ])
 ))
 
+# Shorthands for java.lang types
+VOID = JAVA_PRIMITIVES['void'].primitive
+OBJECT = JavaPackage.JAVA_LANG['Object']
 
 
 # Represent standard package "java.util" as a JavaPackage
@@ -1526,11 +1564,7 @@ JavaPackage.JAVA_UTIL = JavaPackage("java.util", types= \
 )
 
 
-# Shorthands for types
-VOID = JAVA_PRIMITIVES['void'].primitive
-
-OBJECT = JavaPackage.JAVA_LANG['Object']
-
+# Shorthands for java.util types
 LIST: JavaInterface = JavaPackage.JAVA_UTIL['List']
 LIST_IMPL: JavaClass = JavaPackage.JAVA_UTIL['ArrayList']
 MAP: JavaInterface = JavaPackage.JAVA_UTIL['Map']
