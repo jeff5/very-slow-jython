@@ -26,6 +26,7 @@
 .settings/
 .pydevproject
 .idea/
+.vscode/
 
 # Droppings of various tools, not for the record
 *.class

@@ -1,4 +1,4 @@
-// Copyright (c)2025 Jython Developers.
+// Copyright (c)2026 Jython Developers.
 // Licensed to PSF under a contributor agreement.
 package uk.co.farowl.vsj4.core;
 
@@ -19,6 +19,8 @@ import uk.co.farowl.vsj4.internal.Formats.FormatSpec;
 import uk.co.farowl.vsj4.internal.Formats.FormatUnknown;
 import uk.co.farowl.vsj4.internal.IntegerFormatter;
 import uk.co.farowl.vsj4.kernel.Representation;
+import uk.co.farowl.vsj4.support.InterpreterError;
+import uk.co.farowl.vsj4.types.Exposed;
 import uk.co.farowl.vsj4.types.Exposed.Default;
 import uk.co.farowl.vsj4.types.Exposed.DocString;
 import uk.co.farowl.vsj4.types.Exposed.PositionalOnly;
@@ -55,20 +57,7 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
     /** The Python type of {@code int} objects. */
     public static final PyType TYPE = TypeSystem.TYPE_int;
 
-    /** The minimum Java {@code int} as a {@code BigInteger}. */
-    static final BigInteger MIN_INT =
-            BigInteger.valueOf(Integer.MIN_VALUE);
-    /** The maximum Java {@code int} as a {@code BigInteger}. */
-    static final BigInteger MAX_INT =
-            BigInteger.valueOf(Integer.MAX_VALUE);
-    /** The minimum Java {@code long} as a {@code BigInteger}. */
-    static final BigInteger MIN_LONG =
-            BigInteger.valueOf(Long.MIN_VALUE);
-    /** The maximum Java {@code long} as a {@code BigInteger}. */
-    static final BigInteger MAX_LONG =
-            BigInteger.valueOf(Long.MAX_VALUE);
-
-    /** The value of this Python {@code int} (sub-class instances). */
+    /** The value of this Python {@code int}. */
     // Has to be package visible for method implementations to see.
     final BigInteger value;
 
@@ -81,22 +70,6 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
 
     @Override
     public PyType getType() { return TYPE; }
-
-    // Instance methods on PyLong -------------------------------------
-
-    @Override
-    public String toString() { return PyUtil.defaultToString(this); }
-
-    // @Override
-    // public boolean equals(Object obj) {
-    // return PyDict.pythonEquals(this, obj);
-    // }
-    //
-    // @Override
-    // public int hashCode() throws PyException {
-    // // XXX or return value.hashCode() if not a sub-class?
-    // return PyDict.pythonHash(this);
-    // }
 
     // Constructor from Python ----------------------------------------
 
@@ -148,15 +121,79 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
             }
     }
 
-    // Special methods ------------------------------------------------
 
-    @SuppressWarnings("unused")
-    private static Object __repr__(Object self) {
-        assert TYPE.check(self);
-        return asBigInteger(self).toString();
+    // @formatter:off
+    /*
+
+    // Legacy Jython-2-ish code follows ...
+
+    @SuppressWarnings("fallthrough")
+    static Object __new__(PyType subType, Object[] args, String[] kwnames) throws Throwable {
+        Object x = null, obase = null;
+        int argsLen = args.length;
+        switch (argsLen) {
+            case 2:
+                obase = args[1]; // fall through
+            case 1:
+                x = args[0]; // fall through
+            case 0:
+                break;
+            default:
+                throw PyErr.format(PyExc.TypeError, "int() takes at most %d arguments (%d given)", 2, argsLen);
+        }
+        return __new__impl(subType, x, obase);
     }
 
-    // __str__: let object.__str__ handle it (calls __repr__)
+    /**
+     * Implementation of {@code __new__} with classic arguments
+     * unpacked.
+     *
+     * @param subType actual sub-type of int to produce
+     * @param x {@code int}-like or {@code str}-like value or
+     *     {@code null}.
+     * @param obase number base ({@code x} must be {@code str}-like)
+     * @return an {@code int} or sub-class with the right value
+     * @throws Throwable on argument type or other errors
+     * /
+    private static Object __new__impl(PyType subType, Object x, Object obase) throws Throwable {
+
+        if (subType != TYPE) { return longSubtypeNew(subType, x, obase); }
+
+        if (x == null) {
+            // Zero-arg int() ... unless invalidly like int(base=10)
+            if (obase != null) { throw PyErr.format(PyExc.TypeError, "int() missing string argument"); }
+            return 0;
+        }
+
+        if (obase == null)
+            return PyNumber.asLong(x);
+        else {
+            int base = PyNumber.asSize(obase, null);
+            if (base != 0 && (base < 2 || base > 36))
+                throw PyErr.format(PyExc.ValueError, "int() base must be >= 2 and <= 36, or 0");
+            else if (PyUnicode.TYPE.check(x))
+                return PyLong.fromUnicode(x, base);
+            // else if ... support for bytes-like objects
+            else
+                throw PyErr.format(PyExc.TypeError, NON_STR_EXPLICIT_BASE);
+        }
+    }
+
+    /**
+     * Wimpy, slow approach to {@code __new__} calls for sub-types of
+     * {@code int}, that will temporarily create a regular {@code int}
+     * from the arguments.
+     *
+     * @throws Throwable on argument type or other errors
+     * /
+    private static Object longSubtypeNew(PyType subType, Object x, Object obase) throws Throwable {
+        // Create a regular int from whatever arguments we got.
+        Object v = __new__impl(TYPE, x, obase);
+        // create a sub-type instance from the value in tmp
+        return new PyLong.Derived(subType, PyLong.asBigInteger(v));
+    }
+    */
+    // @formatter:on
 
     /**
      * Create an int from the arguments (not a sub-type).
@@ -200,7 +237,110 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
     private static final String NON_STR_EXPLICIT_BASE =
             "int() can't convert non-string with explicit base";
 
-    // int methods ----------------------------------------------------
+
+
+    // Special methods ------------------------------------------------
+
+    /*
+     * These are exposed to Python (or should be) automatically by name.
+     * We make special methods private final, because we can, but the
+     * exposer makes them effectively public and non-final to Python.
+     */
+
+    @SuppressWarnings("unused")
+    private static Object __repr__(Object self) {
+        assert TYPE.check(self);
+        return asBigInteger(self).toString();
+    }
+
+    // __str__: let object.__str__ handle it (calls __repr__)
+
+
+
+    // public Object __tojava__(Class<?> c) {
+    // // XXX something like this necessary in Jython 3 but what?
+    // try {
+    // if (c == Boolean.TYPE || c == Boolean.class) {
+    // return Boolean
+    // .valueOf(!getValue().equals(BigInteger.ZERO));
+    // }
+    // if (c == Byte.TYPE || c == Byte.class) {
+    // return Byte.valueOf(
+    // (byte)getLong(Byte.MIN_VALUE, Byte.MAX_VALUE));
+    // }
+    // if (c == Short.TYPE || c == Short.class) {
+    // return Short.valueOf((short)getLong(Short.MIN_VALUE,
+    // Short.MAX_VALUE));
+    // }
+    // if (c == Integer.TYPE || c == Integer.class) {
+    // return Integer.valueOf((int)getLong(Integer.MIN_VALUE,
+    // Integer.MAX_VALUE));
+    // }
+    // if (c == Long.TYPE || c == Long.class) {
+    // return Long.valueOf(
+    // getLong(Long.MIN_VALUE, Long.MAX_VALUE));
+    // }
+    // if (c == Float.TYPE || c == Double.TYPE || c == Float.class
+    // || c == Double.class) {
+    // return asDouble(this);
+    // }
+    // if (c == BigInteger.class || c == Number.class
+    // || c == Object.class || c == Serializable.class) {
+    // return getValue();
+    // }
+    // } catch (OverflowError e) {
+    // throw new InternalError(e);
+    // }
+    // throw new MissingFeature("default __tojava__ behaviour for %s",
+    // c.getSimpleName());
+    // }
+
+    // XXX __coerce__ and __coerce_ex not needed in Jython 3 ?
+
+
+    // int methods ---------------------------------------------------
+
+    // These are exposed to Python (or should be) via annotations.
+
+
+    @Exposed.Getter("real")
+    public static Object getReal(Object self) { return self; }
+
+    @Exposed.Getter("imag")
+    public static Object getImag(Object self) { return 0; }
+
+    @Exposed.Getter("numerator")
+    public static Object getNumerator(Object self) { return self; }
+
+    @Exposed.Getter("denominator")
+    public static Object getDenominator(Object self) { return 1; }
+
+    @Exposed.PythonMethod
+    static Object __trunc__(Object self) { return from(self); }
+
+    @Exposed.PythonMethod
+    static Object conjugate(Object self) { return from(self); }
+
+    @Exposed.PythonMethod
+    static PyTuple __getnewargs__(Object self) {
+        assert TYPE.check(self);
+        try {
+            return PyTuple.of(convertToBigInteger(self));
+        } catch (NoConversion e) {
+            throw impossible(self);
+        }
+    }
+
+    // @ExposedMethod(doc = BuiltinDocs.long_bit_length_doc)
+    static int bit_length(Object self) {
+        try {
+            BigInteger v = convertToBigInteger(self);
+            if (v.signum() == -1) { v = v.negate(); }
+            return v.bitLength();
+        } catch (NoConversion e) {
+            throw impossible(self);
+        }
+    }
 
     /**
      * Format the {@code self} object.
@@ -248,7 +388,45 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
         }
     }
 
-    // Representations of the value -----------------------------------
+    // Java API -----------------------------------------------------
+
+    /*
+     * These members are not exposed to Python but are used from Java in
+     * support of other object implementations. (Public members will be
+     * client API as this package is exported.)
+     *
+     * Note that instance methods do not define behaviour for the Python
+     * int type in general, just for the PyLong representation (so mostly
+     * for subclasses).
+     */
+
+    @Override
+    public String toString() { return PyUtil.defaultToString(this); }
+
+    // @Override
+    // public boolean equals(Object obj) {
+    // return PyDict.pythonEquals(this, obj);
+    // }
+    //
+    // @Override
+    // public int hashCode() throws PyBaseException {
+    // // XXX or return value.hashCode() if not a sub-class?
+    // return PyDict.pythonHash(this);
+    // }
+
+    /** The minimum Java {@code int} as a {@code BigInteger}. */
+    static final BigInteger MIN_INT =
+            BigInteger.valueOf(Integer.MIN_VALUE);
+    /** The maximum Java {@code int} as a {@code BigInteger}. */
+    static final BigInteger MAX_INT =
+            BigInteger.valueOf(Integer.MAX_VALUE);
+    /** The minimum Java {@code long} as a {@code BigInteger}. */
+    static final BigInteger MIN_LONG =
+            BigInteger.valueOf(Long.MIN_VALUE);
+    /** The maximum Java {@code long} as a {@code BigInteger}. */
+    static final BigInteger MAX_LONG =
+            BigInteger.valueOf(Long.MAX_VALUE);
+
 
     /*
      * These conversion methods are public API. They convert a Python
@@ -358,13 +536,12 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
      * from specific Java types. The methods make use of special methods
      * on the argument and produce Python exceptions when that goes
      * wrong. Note that they never produce a PyLong, but always Java
-     * Integer or BigInteger. The often correspond to CPython public or
+     * Integer or BigInteger. They often correspond to CPython public or
      * internal API.
      */
 
-    // Deleted: static Object fromIntOf(Object integral)
-
-    // Deleted: static Object fromIndexOrIntOf(Object integral)
+    // deleted: fromIntOf ~ _PyLong_FromNbInt gone from v3.11
+    // deleted: fromIndexOrIntOf ~ _PyLong_FromNbIndexOrNbInt too
 
     /**
      * Convert a sequence of Unicode digits in the string u to a Python
@@ -430,17 +607,14 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
         return PyFloat.bigIntegerFromDouble(value);
     }
 
-    // plumbing -------------------------------------------------------
-
-    // Convert between int and other types (core use) -----------------
+    // Plumbing ------------------------------------------------------
 
     /*
-     * These conversion methods are for use internal to the core, in the
-     * implementation of special functions: they may throw NoConversion
-     * on failure, which must be caught by those implementations. They
-     * convert a Python int, or a specific Java implementation of int,
-     * to a specified Java type, or convert from a range of inputs to a
-     * Python int.
+     * These methods are for use internal to the core, including
+     * privately here: they may throw non-Python exception like
+     * NoConversion on failure, which must be caught by those
+     * implementations. They convert a Python int, or a specific Java
+     * implementation of int, to a specific Java type.
      */
 
     /**
@@ -465,17 +639,17 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
     static double convertToDouble(Object v)
             throws NoConversion, PyBaseException {
         // Check against supported types, most likely first
-        if (v instanceof Integer)
+        if (v instanceof Integer vi)
             // No loss of precision
-            return ((Integer)v).doubleValue();
-        else if (v instanceof BigInteger)
+            return vi.doubleValue();
+        else if (v instanceof BigInteger vb)
             // Round half-to-even
-            return convertToDouble((BigInteger)v);
-        else if (v instanceof PyLong)
+            return convertToDouble(vb);
+        else if (v instanceof PyLong vl)
             // Round half-to-even
-            return convertToDouble(((PyLong)v).value);
-        else if (v instanceof Boolean)
-            return (Boolean)v ? 1.0 : 0.0;
+            return convertToDouble(vl.value);
+        else if (v instanceof Boolean vb)
+            return vb ? 1.0 : 0.0;
         throw PyUtil.NO_CONVERSION;
     }
 
@@ -498,7 +672,7 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
         double vv = v.doubleValue();
         // On overflow, doubleValue returns ±∞ rather than throwing.
         if (Double.isInfinite(vv))
-            throw tooLarge("Python int", "float");
+            throw tooLarge("Python int", "double");
         else
             return vv;
     }
@@ -522,14 +696,14 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
     static int convertToInt(Object v)
             throws NoConversion, PyBaseException {
         // Check against supported types, most likely first
-        if (v instanceof Integer)
-            return ((Integer)v).intValue();
-        else if (v instanceof BigInteger)
-            return convertToInt((BigInteger)v);
-        else if (v instanceof PyLong)
-            return convertToInt(((PyLong)v).value);
-        else if (v instanceof Boolean)
-            return (Boolean)v ? 1 : 0;
+        if (v instanceof Integer vi)
+            return vi.intValue();
+        else if (v instanceof BigInteger vb)
+            return convertToInt(vb);
+        else if (v instanceof PyLong vl)
+            return convertToInt(vl.value);
+        else if (v instanceof Boolean vb)
+            return vb ? 1 : 0;
         throw PyUtil.NO_CONVERSION;
     }
 
@@ -551,6 +725,53 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
     }
 
     /**
+     * Convert a Python {@code int} to a Java {@code long} (or throw
+     * {@link NoConversion}). Conversion to an {@code long} may overflow,
+     * raising an exception that is propagated to the caller.
+     * <p>
+     * If the method throws the special exception {@link NoConversion},
+     * the caller must deal with it by throwing an appropriate Python
+     * exception or taking an alternative course of action.
+     *
+     * @param v to convert
+     * @return converted to {@code long}
+     * @throws NoConversion v is not an {@code int}
+     * @throws PyBaseException ({@link PyExc#OverflowError
+     *     OverflowError}) v is too large to be a Java {@code long}
+     */
+    // Compare CPython longobject.c: PyLong_AsLong
+    static long convertToLong(Object v)
+            throws NoConversion, PyBaseException {
+        // Check against supported types, most likely first
+        if (v instanceof Integer vi)
+            return vi.longValue();
+        else if (v instanceof BigInteger vb)
+            return convertToLong(vb);
+        else if (v instanceof PyLong vl)
+            return convertToLong(vl.value);
+        else if (v instanceof Boolean vb)
+            return vb ? 1L : 0L;
+        throw PyUtil.NO_CONVERSION;
+    }
+
+    /**
+     * Convert a {@code BigInteger} to a Java {@code long}. Conversion to
+     * an {@code long} may overflow, raising an exception that is
+     * propagated to the caller.
+     *
+     * @param v to convert
+     * @return converted to {@code long}
+     * @throws PyBaseException ({@link PyExc#OverflowError
+     *     OverflowError}) if too large to be a Java {@code long}
+     */
+    static long convertToLong(BigInteger v) throws PyBaseException {
+        if (v.bitLength() < 64)
+            return v.longValue();
+        else
+            throw tooLarge("Python int", "long");
+    }
+
+    /**
      * Convert a Python {@code int} to a Java {@code BigInteger} (or
      * throw {@link NoConversion}). Conversion may raise an exception
      * that is propagated to the caller. If the Java type of the
@@ -567,14 +788,14 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
      */
     static BigInteger convertToBigInteger(Object v)
             throws NoConversion {
-        if (v instanceof BigInteger)
-            return (BigInteger)v;
-        else if (v instanceof Integer)
-            return BigInteger.valueOf(((Integer)v).longValue());
-        else if (v instanceof PyLong)
-            return ((PyLong)v).value;
-        else if (v instanceof Boolean)
-            return (Boolean)v ? ONE : ZERO;
+        if (v instanceof BigInteger vb)
+            return vb;
+        else if (v instanceof Integer vi)
+            return BigInteger.valueOf(vi.longValue());
+        else if (v instanceof PyLong vl)
+            return vl.value;
+        else if (v instanceof Boolean vb)
+            return vb ? ONE : ZERO;
         throw PyUtil.NO_CONVERSION;
     }
 
@@ -593,7 +814,22 @@ public class PyLong implements /* PyDict.Key, */ WithClass {
     }
 
     private static final String TOO_LARGE =
-            "%s too large to convert to %s";
+            "%s too large to convert to Java %s";
+
+    /**
+     * We received an argument that should be impossible in a correct
+     * interpreter. We use this when conversion of an
+     * {@code Object self} argument may theoretically fail, but we know
+     * that we should only reach that point by paths that guarantee
+     * {@code self`} to be some kind on {@code int}.
+     *
+     * @param o actual argument
+     * @return exception to throw
+     */
+    private static InterpreterError impossible(Object o) {
+        return Abstract.impossibleArgumentError("int", o);
+    }
+
     // formatter ------------------------------------------------------
 
     /**
