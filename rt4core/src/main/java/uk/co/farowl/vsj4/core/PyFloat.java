@@ -67,12 +67,195 @@ public class PyFloat implements WithClass {
     @Override
     public PyType getType() { return TYPE; }
 
-    // Representations of the value -----------------------------------
+    // Constructor from Python ----------------------------------------
+
+    /**
+     * Create a new instance of Python {@code float}, or of a subclass.
+     *
+     * @param cls actual Python sub-class being created
+     * @param x the value
+     * @return object with that type and value
+     */
+    @Exposed.PythonNewMethod
+    public static Object __new__(PyType cls, double x) {
+        /*
+         * We normally arrive here from PyType.__call__, where this/self
+         * is the the type we're asked to construct, and gets passed
+         * here as the 'cls' argument.
+         */
+        if (cls == TYPE) {
+            // A basic float can be represented by a java.lang.Double
+            return Double.valueOf(x);
+
+        } else {
+            /*
+             * We need an instance of a Python subclass C, which means
+             * creating an instance of C's Java representation.
+             */
+            try {
+                // Look up a constructor with the right parameters
+                MethodHandle cons =
+                        cls.constructor(T, double.class).handle();
+                return cons.invokeExact(cls, x);
+            } catch (Throwable e) {
+                throw PyUtil.cannotConstructInstance(cls, TYPE, e);
+            }
+        }
+    }
+
+    // Special methods -----------------------------------------------
 
     /*
-     * These conversion methods are public API. They convert a Python
-     * float, or a Java float-like, to a specified Java type.
+     * We make special methods private final, because we can, but the
+     * exposer makes them effectively public and non-final to Python.
      */
+    @SuppressWarnings("unused")
+    private static final String __repr__(Object self) {
+        assert TYPE.check(self);
+        return formatDouble(doubleValue(self), SPEC_REPR);
+    }
+
+    /** Format specification used by repr(). */
+    private static final Formats.FormatSpec SPEC_REPR =
+            Formats.fromText(">r");
+
+    private final int __hash__() { return PyFloat.__hash__(value); }
+
+    private static final int __hash__(Double self) {
+        /*
+         * The hash should be independent of the representation, so we
+         * make it agree with Java Double.hashCode.
+         */
+        return self.hashCode();
+    }
+
+    /**
+     * Ternary special method {@code __pow__}.
+     *
+     * @param x base
+     * @param y exponent
+     * @param z modulus
+     * @return <i>x<sup>y</sup></i>mod <i>z</i> or <i>x<sup>y</sup></i>
+     */
+    static Object __pow__(Object x, Object y, Object z) {
+        try {
+            if (z == null || z == Py.None) {
+                return pow(toDouble(x), toDouble(y));
+            } else {
+                // Note that we also call __pow__ from PyLong.__pow__
+                throw PyErr.format(PyExc.TypeError, POW_3RD_ARGUMENT);
+            }
+        } catch (NoConversion e) {
+            return Py.NotImplemented;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static Object __rpow__(Object y, Object x) {
+        try {
+            return pow(toDouble(x), toDouble(y));
+        } catch (NoConversion e) {
+            return Py.NotImplemented;
+        }
+    }
+
+    private static final String POW_3RD_ARGUMENT =
+            "pow() 3rd argument not allowed "
+                    + "unless all arguments are integers";
+
+    // float methods -------------------------------------------------
+
+    // These are exposed to Python (or should be) via annotations.
+
+    /**
+     * Format the {@code self} object.
+     *
+     * @param self to format
+     * @param formatSpec specification
+     * @return the formatted string from {@code self}
+     */
+    @PythonMethod
+    static final Object __format__(Object self, Object formatSpec) {
+
+        String stringFormatSpec = PyUnicode.asString(formatSpec,
+                o -> Abstract.argumentTypeError("__format__",
+                        "specification", "str", o));
+
+        try {
+            // Parse the specification
+            FormatSpec spec = Formats.fromText(stringFormatSpec);
+
+            // Get a formatter for the specification
+            Formatter f = new Formatter(spec);
+
+            /*
+             * Format, pad and return a result according to as the
+             * specification argument.
+             */
+            return f.format(self).pad().getResult();
+
+        } catch (FormatOverflow fe) {
+            throw PyErr.format(PyExc.OverflowError, fe.getMessage());
+        } catch (FormatUnknown fe) {
+            throw PyErr.format(PyExc.ValueError,
+                    "%s for object of type '%s'", fe.getMessage(),
+                    PyType.of(self).getName());
+        } catch (FormatError fe) {
+            throw PyErr.format(PyExc.ValueError, fe.getMessage());
+        } catch (NoConversion e) {
+            throw Abstract.impossibleArgumentError("float", self);
+        }
+    }
+
+    /**
+     * Format this float according to the specification passed in.
+     * Supports {@code __format__}, {@code __str__} and
+     * {@code __repr__}.
+     *
+     * @param value to format
+     * @param spec parsed format specification string
+     * @return formatted value
+     */
+    private static String formatDouble(double value,
+            Formats.FormatSpec spec) {
+        try {
+            FloatFormatter f = new Formatter(spec, true);
+            return f.format(value).getResult();
+        } catch (FormatOverflow fe) {
+            throw PyErr.format(PyExc.OverflowError, fe.getMessage());
+        } catch (FormatError fe) {
+            throw PyErr.format(PyExc.ValueError, fe.getMessage());
+        }
+    }
+
+    // Java API -----------------------------------------------------
+
+    /*
+     * These methods are not exposed to Python but are used from Java in
+     * support of other object implementations. (Public members will be
+     * client API as this package is exported.)
+     *
+     * Note that instance methods do not define behaviour for the Python
+     * float type in general, just for the PyFloat representation (so
+     * mostly for subclasses).
+     */
+
+    @Override
+    public String toString() { return PyUtil.defaultToString(this); }
+
+    @Override
+    public boolean equals(Object obj) {
+        // XXX Use Dict.pythonEquals when available
+        if (obj instanceof PyFloat) {
+            PyFloat other = (PyFloat)obj;
+            return other.value == this.value;
+        } else
+            // XXX should try more accepted types. Or __eq__?
+            return false;
+    }
+
+    @Override
+    public int hashCode() { return __hash__(); }
 
     /**
      * Present the value as a Java {@code double} when the argument is
@@ -140,165 +323,16 @@ public class PyFloat implements WithClass {
             throw Abstract.requiredTypeError("a real number", o);
     }
 
-    @Override
-    public String toString() { return PyUtil.defaultToString(this); }
-
-    // Constructor from Python ----------------------------------------
-
-    /**
-     * Create a new instance of Python {@code float}, or of a subclass.
-     *
-     * @param cls actual Python sub-class being created
-     * @param x the value
-     * @return object with that type and value
-     */
-    @Exposed.PythonNewMethod
-    public static Object __new__(PyType cls, double x) {
-        /*
-         * We normally arrive here from PyType.__call__, where this/self
-         * is the the type we're asked to construct, and gets passed
-         * here as the 'cls' argument.
-         */
-        if (cls == TYPE) {
-            // A basic float can be represented by a java.lang.Double
-            return Double.valueOf(x);
-
-        } else {
-            /*
-             * We need an instance of a Python subclass C, which means
-             * creating an instance of C's Java representation.
-             */
-            try {
-                // Look up a constructor with the right parameters
-                MethodHandle cons =
-                        cls.constructor(T, double.class).handle();
-                return cons.invokeExact(cls, x);
-            } catch (Throwable e) {
-                throw PyUtil.cannotConstructInstance(cls, TYPE, e);
-            }
-        }
-    }
-
-    // Special methods -----------------------------------------------
-
-    @SuppressWarnings("unused")
-    private static String __repr__(Object self) {
-        assert TYPE.check(self);
-        return formatDouble(doubleValue(self), SPEC_REPR);
-    }
-
-    /** Format specification used by repr(). */
-    private static final Formats.FormatSpec SPEC_REPR =
-            Formats.fromText(">r");
-
-    /**
-     * Ternary special method {@code __pow__}.
-     *
-     * @param x base
-     * @param y exponent
-     * @param z modulus
-     * @return <i>x<sup>y</sup></i>mod <i>z</i> or <i>x<sup>y</sup></i>
-     */
-    static Object __pow__(Object x, Object y, Object z) {
-        try {
-            if (z == null || z == Py.None) {
-                return pow(toDouble(x), toDouble(y));
-            } else {
-                // Note that we also call __pow__ from PyLong.__pow__
-                throw PyErr.format(PyExc.TypeError, POW_3RD_ARGUMENT);
-            }
-        } catch (NoConversion e) {
-            return Py.NotImplemented;
-        }
-    }
-
-    @SuppressWarnings("unused")
-    private static Object __rpow__(Object y, Object x) {
-        try {
-            return pow(toDouble(x), toDouble(y));
-        } catch (NoConversion e) {
-            return Py.NotImplemented;
-        }
-    }
-
-    private static final String POW_3RD_ARGUMENT =
-            "pow() 3rd argument not allowed "
-                    + "unless all arguments are integers";
-
-    // float methods -------------------------------------------------
-
-    /**
-     * Format the {@code self} object.
-     *
-     * @param self to format
-     * @param formatSpec specification
-     * @return the formatted string from {@code self}
-     */
-    @PythonMethod
-    static final Object __format__(Object self, Object formatSpec) {
-
-        String stringFormatSpec = PyUnicode.asString(formatSpec,
-                o -> Abstract.argumentTypeError("__format__",
-                        "specification", "str", o));
-
-        try {
-            // Parse the specification
-            FormatSpec spec = Formats.fromText(stringFormatSpec);
-
-            // Get a formatter for the specification
-            Formatter f = new Formatter(spec);
-
-            /*
-             * Format, pad and return a result according to as the
-             * specification argument.
-             */
-            return f.format(self).pad().getResult();
-
-        } catch (FormatOverflow fe) {
-            throw PyErr.format(PyExc.OverflowError, fe.getMessage());
-        } catch (FormatUnknown fe) {
-            throw PyErr.format(PyExc.ValueError,
-                    "%s for object of type '%s'", fe.getMessage(),
-                    PyType.of(self).getName());
-        } catch (FormatError fe) {
-            throw PyErr.format(PyExc.ValueError, fe.getMessage());
-        } catch (NoConversion e) {
-            throw Abstract.impossibleArgumentError("float", self);
-        }
-    }
-
-    /**
-     * Format this float according to the specification passed in.
-     * Supports {@code __format__}, {@code __str__} and
-     * {@code __repr__}.
-     *
-     * @param value to format
-     * @param spec parsed format specification string
-     * @return formatted value
-     */
-    private static String formatDouble(double value,
-            Formats.FormatSpec spec) {
-        try {
-            FloatFormatter f = new Formatter(spec, true);
-            return f.format(value).getResult();
-        } catch (FormatOverflow fe) {
-            throw PyErr.format(PyExc.OverflowError, fe.getMessage());
-        } catch (FormatError fe) {
-            throw PyErr.format(PyExc.ValueError, fe.getMessage());
-        }
-    }
 
     // Plumbing ------------------------------------------------------
 
-    // Convert between float and other types (core use) --------------
-
     /*
-     * These conversion methods are for use internal to the core, in the
-     * implementation of special functions: they may throw NoConversion
-     * on failure, which must be caught by those implementations. They
-     * convert a Python float, or a specific Java float-like, to a
-     * specified Java type, or convert from a range of inputs to a
-     * Python float.
+     * These methods are for use internal to the core, including
+     * privately here: they may throw non-Python exception like
+     * NoConversion on failure, which must be caught by those
+     * implementations. Some convert a Python float, or a specific Java
+     * float-like, to a specified Java type, or convert from a range of
+     * inputs to a Python float.
      */
 
     /**

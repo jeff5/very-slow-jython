@@ -684,12 +684,6 @@ class CPython311Frame extends PyFrame<CPython311Code> {
                         break;
                     }
 
-                    case Opcode311.JUMP_BACKWARD_QUICK: {
-                        // Same as plain JUMP_BACKWARD for us
-                        ip -= oparg;
-                        break;
-                    }
-
                     case Opcode311.GET_ITER: {
                         // Replace an iterable with an iterator
                         // obj | -> iter(obj) |
