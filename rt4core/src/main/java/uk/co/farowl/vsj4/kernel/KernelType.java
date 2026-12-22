@@ -140,7 +140,7 @@ public abstract class KernelType extends Representation
      * {@code true} iff the type of {@code o} is a Python sub-type of
      * {@code this} (including exactly {@code this} type). This is
      * likely to be used in the form:<pre>
-     * if(!PyUnicode.TYPE.check(oName)) throw ...
+     * if (!PyUnicode.TYPE.check(oName)) throw ...
      * </pre>
      *
      * @param o object to test
@@ -155,7 +155,7 @@ public abstract class KernelType extends Representation
     /**
      * {@code true} iff the Python type of {@code o} is exactly
      * {@code this} type. This is likely to be used in the form:<pre>
-     * if(!PyUnicode.TYPE.checkExact(oName)) throw ...
+     * if (!PyUnicode.TYPE.checkExact(oName)) throw ...
      * </pre>
      *
      * @param o object to test

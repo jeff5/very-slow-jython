@@ -222,7 +222,6 @@ public class PyNumber extends Abstract {
      */
     // Compare CPython PyIndex_Check in abstract.c
     public static boolean indexCheck(Object obj) {
-
         return BaseType.of(obj).hasFeature(KernelTypeFlag.HAS_INDEX);
     }
 
@@ -370,45 +369,41 @@ public class PyNumber extends Abstract {
     static Object asLong(Object o) throws PyBaseException, Throwable {
 
         Representation rep = representation(o);
-
         if (rep.isIntExact()) { return o; }
 
-        BaseType oType = rep.pythonType(o);
-
-        try { // calling __int__
+        try {
+            // Call __int__ if defined. (Should be in int subclasses.)
             Object result = rep.op_int().invokeExact(o);
-            Representation resultRep = representation(result);
-            if (!resultRep.isIntExact()) {
-                BaseType resultType = resultRep.pythonType(result);
-                if (resultType.hasFeature(TypeFlag.INT_SUBCLASS)) {
-                    // Result not of exact type int but is a subclass
-                    result = PyLong.from(returnDeprecation("__int__",
-                            "int", result));
-                } else
-                    throw returnTypeError("__int__", "int", result);
+            rep = representation(result);
+            if (rep.isIntExact()) { return result; }
+            if (rep.pythonType(result)
+                    .hasFeature(TypeFlag.INT_SUBCLASS)) {
+                // Warn about this and make a clean Python int
+                return PyLong.from(
+                        returnDeprecation("__int__", "int", result));
             }
-            return result;
+            throw returnTypeError("__int__", "int", result);
         } catch (EmptyException e) {}
 
+        // Fall out here if __int__ was not defined.
+        BaseType oType = rep.pythonType(o);
         if (oType.hasFeature(KernelTypeFlag.HAS_INDEX)) {
             return index(o);
         }
 
-        // XXX Not implemented: else try the __trunc__ method
+        // Try the __trunc__ method
+        Object trunc = oType.lookup("__trunc__");
+        if (trunc != null) { return Callables.call(trunc, o); }
 
         if (oType.hasFeature(TypeFlag.STR_SUBCLASS))
             return PyLong.fromUnicode(o, 10);
 
-        // if ( ... ) ... support for bytes-like objects
+        // TODO if ( ... ) ... support for bytes-like objects
+
         else
             throw argumentTypeError("int", 0,
                     "a string, a bytes-like object or a number", o);
     }
-
-    private static final String CANNOT_INTERPRET_AS_INT =
-            "'%.200s' object cannot be interpreted as an integer";
-    private static final String CANNOT_FIT =
-            "cannot fit '%.200s' into an index-sized integer";
 
     /**
      * Convert an object to a Python {@code float}, This is the
@@ -422,42 +417,39 @@ public class PyNumber extends Abstract {
      * @throws Throwable on other errors
      */
     // Compare CPython abstract.c: PyNumber_Float
-    public static Object toFloat(Object o)
+    public static Object asFloat(Object o)
             throws PyBaseException, Throwable {
         /*
-         * Ever so similar to PyFloat.asDouble, but returns always
+         * Ever so similar to PyFloat.asDouble, but always returns
          * exactly a PyFloat, constructed if necessary from the value in
          * a sub-type of PyFloat, or from a string.
          */
         Representation rep = representation(o);
+        if (rep.isFloatExact()) { return o; }
 
-        if (rep.isFloatExact()) {
-            return o;
+        try {
+            // Call __float__ if defined
+            Object result = rep.op_float().invokeExact(o);
+            rep = representation(result);
+            if (rep.isFloatExact()) { return result; }
+            if (rep.pythonType(result).isSubTypeOf(PyFloat.TYPE)) {
+                // Warn about this and make a clean Python float
+                return PyFloat.asDouble(returnDeprecation("__float__",
+                        "float", result));
+            }
+            // Return was not a Python float at all
+            throw returnTypeError("__float__", "float", result);
+        } catch (EmptyException e) {}
 
-        } else {
-            try {
-                // Try __float__ (if defined)
-                Object r = rep.op_float().invokeExact(o);
-                // Either return r or raise TypeError.
-                rep = representation(r);
-                if (!rep.isFloatExact()) {
-                    return r;
-                } else if (rep.pythonType(r)
-                        .isSubTypeOf(PyFloat.TYPE)) {
-                    // Warn about this and make a clean Python float
-                    return PyFloat.asDouble(
-                            returnDeprecation("__float__", "float", r));
-                } else {
-                    // Return was not a Python float at all
-                    throw returnTypeError("__float__", "float", r);
-                }
-            } catch (EmptyException e) {}
-
-            // Fall out here if __float__ was not defined.
-            if (rep.pythonType(o).hasFeature(KernelTypeFlag.HAS_INDEX))
-                return PyLong.asDouble(PyNumber.index(o));
-            else
-                return PyFloat.fromString(o);
-        }
+        // Fall out here if __float__ was not defined.
+        if (rep.pythonType(o).hasFeature(KernelTypeFlag.HAS_INDEX))
+            return PyLong.asDouble(PyNumber.index(o));
+        else
+            return PyFloat.fromString(o);
     }
+
+    private static final String CANNOT_INTERPRET_AS_INT =
+            "'%.200s' object cannot be interpreted as an integer";
+    private static final String CANNOT_FIT =
+            "cannot fit '%.200s' into an index-sized integer";
 }

@@ -9,7 +9,6 @@ import static uk.co.farowl.vsj4.core.PyFloatMethods.toDouble;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
-import java.math.BigInteger;
 
 import uk.co.farowl.vsj4.core.PyUtil.NoConversion;
 import uk.co.farowl.vsj4.internal.EmptyException;
@@ -127,6 +126,14 @@ public class PyFloat implements WithClass {
          * make it agree with Java Double.hashCode.
          */
         return self.hashCode();
+    }
+
+    @SuppressWarnings("unused")
+    private final Object __int__() { return PyLong.fromDouble(value); }
+
+    @SuppressWarnings("unused")
+    private static final Object __int__(Double self) {
+        return PyLong.fromDouble(self);
     }
 
     /**
@@ -323,7 +330,6 @@ public class PyFloat implements WithClass {
             throw Abstract.requiredTypeError("a real number", o);
     }
 
-
     // Plumbing ------------------------------------------------------
 
     /*
@@ -375,74 +381,6 @@ public class PyFloat implements WithClass {
         // Keep it simple (a lot simpler than in CPython)
         return Double.valueOf(v.toString());
     }
-
-    /**
-     * Convert a Java {@code double} to Java {@code BigInteger} by
-     * truncation.
-     *
-     * @param value to convert
-     * @return BigInteger equivalent.
-     * @throws PyBaseException ({@link PyExc#OverflowError
-     *     OverflowError}) when this is a floating infinity
-     * @throws PyBaseException ({@link PyExc#ValueError ValueError})
-     *     when this is a floating NaN
-     */
-    // Somewhat like CPython longobject.c :: PyLong_FromDouble
-    static BigInteger bigIntegerFromDouble(double value)
-            throws PyBaseException {
-
-        long raw = Double.doubleToRawLongBits(value);
-        long e = (raw & EXPONENT) >>> SIGNIFICAND_BITS;
-        int exponent = ((int)e) - EXPONENT_BIAS;
-
-        if (exponent < 63)
-            // Give the job to the hardware.
-            return BigInteger.valueOf((long)value);
-
-        else if (exponent > 1023) {
-            // raw exponent was 0x7ff
-            if ((raw & SIGNIFICAND) == 0)
-                throw cannotConvertInf("integer");
-            else
-                throw cannotConvertNaN("integer");
-
-        } else {
-            // Get the signed version of the significand
-            long significand = IMPLIED_ONE | raw & SIGNIFICAND;
-            long v = (raw & SIGN) == 0L ? significand : -significand;
-            // Shift (left or right) according to the exponent
-            return BigInteger.valueOf(v)
-                    .shiftLeft(exponent - SIGNIFICAND_BITS);
-        }
-    }
-
-    // IEE-754 64-bit floating point parameters
-    private static final int SIGNIFICAND_BITS = 52; // exc. implied 1
-    private static final int EXPONENT_BITS = 11;
-    private static final int EXPONENT_BIAS = 1023;
-
-    // Masks derived from the 64-bit floating point parameters
-    private static final long IMPLIED_ONE = 1L << SIGNIFICAND_BITS;
-    // = 0x0010000000000000L
-    private static final long SIGNIFICAND = IMPLIED_ONE - 1;
-    // = 0x000fffffffffffffL
-    private static final long SIGN = IMPLIED_ONE << EXPONENT_BITS;
-    // = 0x8000000000000000L;
-    private static final long EXPONENT = SIGN - IMPLIED_ONE;
-    // = 0x7ff0000000000000L;
-
-    private static PyBaseException cannotConvertInf(String to) {
-        String msg = String.format(CANNOT_CONVERT, "infinity", to);
-        return PyErr.format(PyExc.OverflowError, msg);
-    }
-
-    private static PyBaseException cannotConvertNaN(String to) {
-        String msg = String.format(CANNOT_CONVERT, "NaN", to);
-        return PyErr.format(PyExc.ValueError, msg);
-    }
-
-    private static final String CANNOT_CONVERT =
-            "cannot convert float %s to %s";
 
     /**
      * Exponentiation with Python semantics.
@@ -547,6 +485,8 @@ public class PyFloat implements WithClass {
         long vBits = Double.doubleToRawLongBits(v);
         return ((uBits ^ vBits) & SIGN) == 0L;
     }
+
+    private static final long SIGN = 0x8000000000000000L;
 
     /**
      * Inner method for {@code __floordiv__} and {@code __rfloordiv__}.
